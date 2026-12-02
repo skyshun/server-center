@@ -1,0 +1,35 @@
+# Build outputs
+/dist/
+/bin/
+*.exe
+*.out
+*.test
+coverage.txt
+
+# Local runtime data
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Frontend & Engineering Tooling
+node_modules/
+web/.vite/
+.eslintcache
+.pnpm-debug.log*
+center/ui/dist/*
+!center/ui/dist/.gitkeep
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Local secrets & configs
+*.local.yaml
+*.key
+*.pem
+*.crt

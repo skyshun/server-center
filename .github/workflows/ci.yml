@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: Web Lint, Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Prettier formatting
+        run: pnpm run format:check
+
+      - name: Run ESLint
+        run: pnpm run lint:web
+
+      - name: Typecheck & Build Web Console
+        run: pnpm --dir web run build
+
+  go:
+    name: Go Lint, Test & Cross-Compile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Check gofmt formatting
+        run: |
+          unformatted=$(gofmt -s -l ./agent ./center ./pkg)
+          if [ -n "$unformatted" ]; then
+            echo "The following files are not formatted with gofmt -s:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.1.6
+
+      - name: Run unit & integration tests
+        run: go test -count=1 ./...
+
+      - name: Verify static cross-compilation (Linux & Windows)
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./center/cmd/center ./agent/cmd/agent
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./center/cmd/center ./agent/cmd/agent

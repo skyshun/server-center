@@ -1,0 +1,92 @@
+syntax = "proto3";
+
+package servercenter.v1;
+
+option go_package = "server-center/proto/gen/go/servercenter/v1;scv1";
+
+// 节点运行状态
+enum NodeStatus {
+  NODE_STATUS_UNSPECIFIED = 0;
+  NODE_STATUS_ONLINE      = 1;
+  NODE_STATUS_OFFLINE     = 2;
+  NODE_STATUS_UPGRADING   = 3;
+  NODE_STATUS_DRAINING    = 4;
+}
+
+// 进程标准运行态（屏蔽 Supervisor / Systemd / Docker 底层差异）
+enum ProcessState {
+  PROCESS_STATE_UNSPECIFIED = 0;
+  PROCESS_STATE_STOPPED     = 1;
+  PROCESS_STATE_STARTING    = 2;
+  PROCESS_STATE_RUNNING     = 3;
+  PROCESS_STATE_BACKOFF     = 4;
+  PROCESS_STATE_STOPPING    = 5;
+  PROCESS_STATE_EXITED      = 6;
+  PROCESS_STATE_FATAL       = 7;
+  PROCESS_STATE_UNKNOWN     = 8;
+}
+
+// 控制指令动作类型
+enum CommandAction {
+  COMMAND_ACTION_UNSPECIFIED     = 0;
+  COMMAND_ACTION_PROC_LIST       = 1;  // 刷新进程列表
+  COMMAND_ACTION_PROC_START      = 2;  // 启动进程
+  COMMAND_ACTION_PROC_STOP       = 3;  // 停止进程
+  COMMAND_ACTION_PROC_RESTART    = 4;  // 重启进程
+  COMMAND_ACTION_PROC_RELOAD     = 5;  // 重载配置 (reread + update)
+  COMMAND_ACTION_PROC_WRITE_CONF = 6;  // 下发托管配置并重载
+  COMMAND_ACTION_CRON_TRIGGER    = 7;  // 立即触发一次定时任务（手动补跑/RANDOM 调度）
+  COMMAND_ACTION_CRON_KILL       = 8;  // 强杀执行中的任务进程组 (-pgid)
+  COMMAND_ACTION_LOG_TAIL_START  = 9;  // 开启按需日志追踪
+  COMMAND_ACTION_LOG_TAIL_STOP   = 10; // 停止日志追踪释放句柄
+  COMMAND_ACTION_SELF_UPGRADE    = 11; // 执行灰度自升级
+}
+
+// 指令执行状态
+enum CommandStatus {
+  COMMAND_STATUS_UNSPECIFIED = 0;
+  COMMAND_STATUS_ACCEPTED    = 1;
+  COMMAND_STATUS_RUNNING     = 2;
+  COMMAND_STATUS_SUCCEEDED   = 3;
+  COMMAND_STATUS_FAILED      = 4;
+  COMMAND_STATUS_TIMEOUT     = 5;
+}
+
+// 定时任务防重入并发策略
+enum ConcurrencyPolicy {
+  CONCURRENCY_POLICY_UNSPECIFIED = 0;
+  CONCURRENCY_POLICY_SKIP        = 1; // 前序未结束则跳过本次触发
+  CONCURRENCY_POLICY_PARALLEL    = 2; // 允许并发重入执行
+  CONCURRENCY_POLICY_REPLACE     = 3; // 强杀前序进程组后启动新实例
+}
+
+// 宿主机静态画像
+message HostInfo {
+  string hostname          = 1;
+  repeated string ip_addrs = 2;
+  string os                = 3; // linux / windows
+  string platform          = 4; // centos / ubuntu / debian / rocky
+  string platform_version  = 5; // 7.9 / 22.04
+  string kernel_version    = 6;
+  string arch              = 7; // amd64 / arm64
+  int32  cpu_cores         = 8;
+  uint64 mem_total_bytes   = 9;
+  uint64 disk_total_bytes  = 10;
+  string agent_version     = 11;
+  repeated string drivers  = 12; // ["supervisor", "systemd"]
+}
+
+// 常驻进程摘要
+message ProcessInfo {
+  string driver         = 1; // supervisor / systemd / mock
+  string name           = 2;
+  string group          = 3;
+  ProcessState state    = 4;
+  int32  pid            = 5;
+  int64  uptime_sec     = 6;
+  double cpu_percent    = 7;
+  uint64 rss_bytes      = 8;
+  string stdout_logfile = 9;
+  string stderr_logfile = 10;
+  string description    = 11;
+}

@@ -1,0 +1,42 @@
+center:
+  grpc_addr: 'ops.example.com:9090'
+  tls_enabled: false
+  # tls:
+  #   enabled: true
+  #   ca_file: "/etc/server-agent/tls/ca.crt"
+  #   server_name: "ops.example.com"
+  ws_fallback_url: 'wss://ops.example.com/grpc-ws'
+  bootstrap_token: 'bt_replace_with_token_from_center_ui'
+  dial_timeout_sec: 10
+
+node:
+  hostname_override: ''
+  disk_path: '/'
+  labels:
+    env: 'prod'
+    os_family: 'linux'
+
+storage:
+  bolt_path: '/var/lib/server-agent/agent.db'
+
+supervisor:
+  enabled: true
+  socket_path: '/var/run/supervisor.sock'
+  # Ubuntu: /etc/supervisor/conf.d (.conf) | CentOS/Rocky: /etc/supervisord.d (.ini)
+  conf_dir: '/etc/supervisor/conf.d'
+  conf_ext: '.conf'
+  username: ''
+  password: ''
+
+systemd:
+  enabled: true
+  unit_dir: '/etc/systemd/system'
+  unit_prefix: ''
+  use_user_bus: false
+
+mock:
+  enabled: false
+
+log_tail:
+  max_streams: 8
+  idle_ttl_sec: 1800

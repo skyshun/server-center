@@ -1,0 +1,20 @@
+[Unit]
+Description=Server Center - Unified Operations Control Plane
+After=network-online.target mysql.service postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=servercenter
+Group=servercenter
+WorkingDirectory=/opt/server-center
+EnvironmentFile=-/etc/server-center/center.env
+ExecStart=/opt/server-center/bin/server-center -config /etc/server-center/center.yaml
+Restart=always
+RestartSec=3s
+LimitNOFILE=65535
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

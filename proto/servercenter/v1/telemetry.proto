@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+package servercenter.v1;
+
+option go_package = "server-center/proto/gen/go/servercenter/v1;scv1";
+
+import "servercenter/v1/common.proto";
+import "servercenter/v1/control.proto";
+
+service NodeTelemetryService {
+  // 周期上报宿主机资源指标与受管进程快照
+  rpc ReportMetrics(stream MetricsReport) returns (TelemetryAck);
+
+  // 上行实时日志批流（100ms 或 32KB 聚合封包 + 背压丢行统计）
+  rpc PushLogStream(stream LogBatch) returns (TelemetryAck);
+
+  // 网络恢复后批量幂等补传 bbolt 中积压的离线定时任务记录
+  rpc SyncOfflineCronRuns(SyncOfflineCronRunsRequest) returns (SyncOfflineCronRunsResponse);
+}
+
+message MetricsReport {
+  string               node_id          = 1;
+  int64                collected_at_ms  = 2;
+  double               cpu_usage_pct    = 3;
+  double               mem_usage_pct    = 4;
+  uint64               mem_used_bytes   = 5;
+  double               disk_usage_pct   = 6;
+  uint64               disk_used_bytes  = 7;
+  double               load1            = 8;
+  double               load5            = 9;
+  double               load15           = 10;
+  uint64               net_rx_bytes_sec = 11;
+  uint64               net_tx_bytes_sec = 12;
+  repeated ProcessInfo processes        = 13;
+}
+
+message LogBatch {
+  string          stream_id     = 1;
+  string          node_id       = 2;
+  uint64          seq           = 3;
+  int64           produced_ms   = 4;
+  repeated string lines         = 5; // 单行上限 16KB，单批累计上限 32KB
+  uint64          dropped_lines = 6; // 距离上一批因背压环形缓冲满丢弃的行数
+  bool            rotated       = 7; // 本批是否发生了 logrotate 文件切换
+  bool            eof           = 8;
+}
+
+message TelemetryAck {
+  bool   ok      = 1;
+  string message = 2;
+}
+
+message SyncOfflineCronRunsRequest {
+  string                       node_id = 1;
+  repeated CronExecutionReport reports = 2; // 单批上限 100 条
+}
+
+message SyncOfflineCronRunsResponse {
+  repeated string acked_run_uuids = 1; // Center 已落库确认的 run_uuid，Agent 收到后从 bbolt 删除
+}

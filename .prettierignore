@@ -1,0 +1,13 @@
+node_modules/
+dist/
+center/ui/dist/
+proto/gen/
+pnpm-lock.yaml
+go.mod
+go.sum
+*.sh
+*.service
+*.conf
+*.ps1
+Makefile
+CHANGELOG.md

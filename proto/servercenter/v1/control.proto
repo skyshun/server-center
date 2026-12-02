@@ -1,0 +1,169 @@
+syntax = "proto3";
+
+package servercenter.v1;
+
+option go_package = "server-center/proto/gen/go/servercenter/v1;scv1";
+
+import "servercenter/v1/common.proto";
+
+service NodeControlService {
+  // 首次或重连握手：认证身份并获取短期会话 JWT 与心跳参数
+  rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
+
+  // 高优先级双向控制长连接：心跳保活、异步指令下发与回执、Cron 快照同步、自升级触发
+  rpc ControlStream(stream AgentControlFrame) returns (stream CenterControlFrame);
+}
+
+message RegisterNodeRequest {
+  string node_id              = 1; // 首次注册为空，重连携带本地 bbolt 持久化的 ID
+  string bootstrap_token      = 2; // 首次接入环境注册令牌
+  string node_secret          = 3; // 已注册节点专属密钥
+  HostInfo host_info          = 4;
+  map<string, string> labels  = 5; // 如 {"env":"prod","role":"queue-worker","region":"hz"}
+  uint64 local_cron_version   = 6; // 本地 bbolt 当前缓存的 Cron 快照版本号
+}
+
+message RegisterNodeResponse {
+  string node_id              = 1;
+  string node_secret          = 2; // 首次注册或密钥轮换时下发
+  string session_jwt          = 3; // Stream 鉴权 Bearer Token
+  int32  heartbeat_sec        = 4; // 默认 10s
+  int32  metrics_sec          = 5; // 默认 15s
+  uint64 center_cron_version  = 6; // 若大于 local_cron_version，随后通过 ControlStream 推送快照
+  int64  server_unix_ms       = 7; // 用于检测宿主机时钟漂移告警
+}
+
+// Agent -> Center 上行控制帧
+message AgentControlFrame {
+  int64 timestamp_ms = 1;
+  oneof payload {
+    HeartbeatPing       heartbeat      = 2;
+    CommandAck          command_ack    = 3;
+    CommandResult       command_result = 4;
+    CronSyncApplied     cron_applied   = 5;
+    CronExecutionReport cron_report    = 6; // 在线实时 Cron 状态快速上报
+  }
+}
+
+// Center -> Agent 下行控制帧
+message CenterControlFrame {
+  int64 timestamp_ms = 1;
+  oneof payload {
+    HeartbeatPong    heartbeat_pong = 2;
+    CommandRequest   command_req    = 3;
+    CronSyncSnapshot cron_snapshot  = 4;
+  }
+}
+
+message HeartbeatPing {
+  uint64 seq                = 1;
+  int64  agent_uptime_sec   = 2;
+  uint64 agent_rss_bytes    = 3; // 自监控探针内存水位（监控 <= 30MB 目标）
+  double load1              = 4;
+  int32  running_procs      = 5;
+  int32  active_cron_runs   = 6;
+  uint64 local_cron_version = 7;
+}
+
+message HeartbeatPong {
+  uint64 seq            = 1;
+  int64  server_unix_ms = 2;
+}
+
+// 异步控制指令请求（带幂等键 command_id）
+message CommandRequest {
+  string        command_id  = 1; // 全局唯一幂等 UUID
+  string        task_id     = 2; // 关联的父异步任务单号
+  CommandAction action      = 3;
+  int32         timeout_sec = 4;
+  oneof target {
+    ProcessActionTarget proc_target    = 10;
+    CronTriggerTarget   cron_target    = 11;
+    LogTailTarget       log_target     = 12;
+    SelfUpgradeTarget   upgrade_target = 13;
+  }
+}
+
+message ProcessActionTarget {
+  string driver         = 1; // supervisor / systemd / mock
+  string program_name   = 2; // 如 "order-worker:order-worker_00" 或 "order-worker:*"
+  string config_name    = 3; // 写配置时的文件名，如 "order-worker.conf"
+  string config_content = 4; // 托管配置全文
+}
+
+message CronTriggerTarget {
+  uint64 job_id        = 1;
+  string run_uuid      = 2; // Center 预分配执行唯一号
+  string trigger_type  = 3; // MANUAL / SCHEDULED_RANDOM / RETRY
+  CronJobSpec job_spec = 4; // 用于未驻留本地快照的 RANDOM 动态路由任务立即执行
+}
+
+message LogTailTarget {
+  string stream_id    = 1;
+  string driver       = 2; // supervisor / file / mock
+  string program_name = 3;
+  string log_path     = 4; // 直接文件路径或由驱动解析路径
+  string stream_type  = 5; // stdout / stderr
+  int32  tail_lines   = 6; // 初始回溯行数，默认 200
+}
+
+message SelfUpgradeTarget {
+  string target_version = 1;
+  string download_url   = 2;
+  string sha256_hex     = 3;
+  uint64 size_bytes     = 4;
+}
+
+message CommandAck {
+  string        command_id = 1;
+  CommandStatus status     = 2; // ACCEPTED / RUNNING
+  string        message    = 3;
+}
+
+message CommandResult {
+  string               command_id  = 1;
+  string               task_id     = 2;
+  CommandStatus        status      = 3; // SUCCEEDED / FAILED / TIMEOUT
+  int32                exit_code   = 4;
+  string               message     = 5;
+  string               output      = 6;
+  repeated ProcessInfo processes   = 7; // PROC_* 操作后顺带回传最新进程状态列表
+}
+
+// 定时任务单条规约（持久化至 Agent 本地 bbolt 支持断网自治）
+message CronJobSpec {
+  uint64              job_id             = 1;
+  string              name               = 2;
+  string              cron_expr          = 3; // 6 字段秒级表达式，如 "0 */5 * * * *"
+  string              command            = 4;
+  string              work_dir           = 5;
+  string              run_as_user        = 6;
+  map<string, string> env                = 7;
+  int32               timeout_sec        = 8;
+  int32               max_retries        = 9;
+  int32               retry_interval_sec = 10;
+  ConcurrencyPolicy   concurrency_policy = 11;
+  bool                enabled            = 12;
+}
+
+message CronSyncSnapshot {
+  uint64               version = 1;
+  repeated CronJobSpec jobs    = 2; // 该节点应本地自治执行的完整任务集（SPECIFIED 命中本机 + BROADCAST）
+}
+
+message CronSyncApplied {
+  uint64 version    = 1;
+  int32  jobs_count = 2;
+}
+
+message CronExecutionReport {
+  string run_uuid      = 1;
+  uint64 job_id        = 2;
+  string trigger_type  = 3; // SCHEDULED / MANUAL / RETRY / OFFLINE_SYNC
+  string status        = 4; // RUNNING / SUCCEEDED / FAILED / TIMEOUT / SKIPPED / KILLED
+  int64  started_at_ms = 5;
+  int64  ended_at_ms   = 6;
+  int32  exit_code     = 7;
+  string output_tail   = 8; // 截断保留末尾最大 64KB 输出
+  string error_msg     = 9;
+}

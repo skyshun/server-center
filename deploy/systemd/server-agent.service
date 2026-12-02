@@ -1,0 +1,22 @@
+[Unit]
+Description=Server Center Node Agent
+After=network-online.target supervisord.service supervisor.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/var/lib/server-agent
+ExecStart=/usr/local/bin/server-agent -config /etc/server-agent/agent.yaml
+Restart=always
+RestartSec=2s
+# Critical: only stop the Agent process itself on restart or self-upgrade; never kill managed child workloads.
+KillMode=process
+LimitNOFILE=65535
+MemoryHigh=40M
+MemoryMax=80M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

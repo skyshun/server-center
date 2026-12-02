@@ -1,0 +1,29 @@
+{
+  "name": "server-center-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "prepare": "husky",
+    "lint": "pnpm run lint:web && pnpm run lint:go",
+    "lint:web": "pnpm --dir web run lint",
+    "lint:web:fix": "pnpm --dir web run lint:fix",
+    "lint:go": "node scripts/lint-go.mjs run ./...",
+    "typecheck": "pnpm --dir web run typecheck",
+    "format": "prettier --write . && gofmt -s -w ./agent ./center ./pkg",
+    "format:check": "prettier --check .",
+    "release": "commit-and-tag-version",
+    "release:patch": "commit-and-tag-version --release-as patch",
+    "release:minor": "commit-and-tag-version --release-as minor",
+    "release:major": "commit-and-tag-version --release-as major",
+    "release:dry": "commit-and-tag-version --dry-run"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "^19.8.0",
+    "@commitlint/config-conventional": "^19.8.0",
+    "commit-and-tag-version": "^12.5.0",
+    "husky": "^9.1.7",
+    "lint-staged": "^15.5.0",
+    "prettier": "^3.5.3"
+  }
+}

@@ -1,0 +1,47 @@
+server:
+  http_addr: '127.0.0.1:8080'
+  grpc_addr: '0.0.0.0:9090'
+  public_base_url: 'https://ops.example.com'
+  releases_dir: '/opt/server-center/releases'
+  grpc_tls:
+    enabled: false
+    # cert_file: "/etc/server-center/tls/server.crt"
+    # key_file: "/etc/server-center/tls/server.key"
+    # ca_file: "/etc/server-center/tls/ca.crt"
+    # client_auth: false
+
+database:
+  # Default out-of-the-box pure-Go SQLite; switch to mysql or postgres for HA production.
+  driver: 'sqlite'
+  dsn: '/opt/server-center/data/center.db'
+  # driver: "mysql"
+  # dsn: "servercenter:password@tcp(127.0.0.1:3306)/server_center?charset=utf8mb4&parseTime=True&loc=Local"
+
+auth:
+  # Prefer injecting SC_JWT_SECRET & SC_MASTER_KEY via /etc/server-center/center.env in production.
+  jwt_secret: 'replace-with-strong-random-jwt-secret'
+  master_key: 'replace-with-32-byte-hex-aes-256-gcm-key'
+  token_ttl_hours: 24
+  default_admin_user: 'admin'
+  default_admin_password: 'ChangeMe123!'
+  default_bootstrap_token: 'bt_replace_with_initial_token'
+  oidc:
+    enabled: false
+    display_name: '企业 SSO (OIDC)'
+    issuer_url: 'https://idp.example.com/realms/prod'
+    client_id: 'server-center'
+    client_secret: ''
+    redirect_url: 'https://ops.example.com/api/v1/auth/oidc/callback'
+    scopes: ['openid', 'profile', 'email', 'groups']
+    role_claim: 'groups'
+    role_mapping:
+      'sre-admins': 'super_admin'
+      'ops-team': 'ops_engineer'
+    default_role: 'viewer'
+    auto_create_users: true
+
+heartbeat:
+  interval_sec: 10
+  metrics_sec: 15
+  offline_threshold_sec: 30
+  sweep_interval_sec: 5
