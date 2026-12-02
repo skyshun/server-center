@@ -11,6 +11,8 @@ import (
 //go:embed all:dist
 var distFS embed.FS
 
+var fallbackIndexHTML = []byte("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\"><title>Server Center</title></head><body><h1>Server Center</h1><p>Web console assets are not built yet. Run <code>pnpm --dir web run build</code> before compiling.</p></body></html>")
+
 // DistFS returns the embedded frontend build directory rooted at dist/.
 func DistFS() (fs.FS, error) {
 	return fs.Sub(distFS, "dist")
@@ -40,8 +42,7 @@ func SPAHandler() http.Handler {
 
 		indexBytes, err := fs.ReadFile(sub, "index.html")
 		if err != nil {
-			http.NotFound(w, r)
-			return
+			indexBytes = fallbackIndexHTML
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
