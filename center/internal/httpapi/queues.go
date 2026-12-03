@@ -65,14 +65,91 @@ func (h *handler) previewQueueDecode(c *gin.Context) {
 // --- Queue Connections CRUD ---
 
 type queueConnectionPayload struct {
-	Name            string   `json:"name"`
-	Driver          string   `json:"driver"`
-	DSN             string   `json:"dsn"`
-	DBIndex         int      `json:"db_index"`
-	TLSEnabled      bool     `json:"tls_enabled"`
-	KeyPrefix       string   `json:"key_prefix"`
-	DefaultDecoders []string `json:"default_decoders"`
-	Status          string   `json:"status"`
+	ID              uint64                        `json:"id,omitempty"`
+	Name            string                        `json:"name"`
+	Driver          string                        `json:"driver"`
+	DSN             string                        `json:"dsn"`
+	DBIndex         int                           `json:"db_index"`
+	TLSEnabled      bool                          `json:"tls_enabled"`
+	KeyPrefix       string                        `json:"key_prefix"`
+	DefaultDecoders []string                      `json:"default_decoders"`
+	Status          string                        `json:"status"`
+	Options         *model.QueueConnectionOptions `json:"options,omitempty"`
+}
+
+func resolveConnectionInput(req queueConnectionPayload, prevDSN string, prevOpts model.QueueConnectionOptions) (plainDSN string, mergedOpts model.QueueConnectionOptions, dbIndex int, tlsEnabled bool) {
+	dbIndex = req.DBIndex
+	tlsEnabled = req.TLSEnabled
+
+	if req.Options != nil {
+		mergedOpts = queue.MergeMaskedOptions(*req.Options, prevOpts)
+	} else {
+		mergedOpts = prevOpts
+	}
+
+	if strings.TrimSpace(mergedOpts.Host) != "" && (req.Options != nil && strings.TrimSpace(req.Options.Host) != "") {
+		if mergedOpts.Port <= 0 {
+			mergedOpts.Port = 6379
+		}
+		plainDSN = queue.BuildDSNFromParts(mergedOpts.Host, mergedOpts.Port, mergedOpts.Username, mergedOpts.Password, dbIndex, tlsEnabled)
+		return plainDSN, mergedOpts, dbIndex, tlsEnabled
+	}
+
+	// Fallback to raw DSN mode (backward compatible with legacy DSN-only payloads).
+	plainDSN = queue.MergeMaskedDSN(req.DSN, prevDSN)
+	if h, p, u, pw, parsedDB, parsedTLS, ok := queue.ParseDSNParts(plainDSN, dbIndex); ok {
+		mergedOpts.Host = h
+		mergedOpts.Port = p
+		mergedOpts.Username = u
+		mergedOpts.Password = pw
+		dbIndex = parsedDB
+		if parsedTLS {
+			tlsEnabled = true
+		}
+	}
+	return plainDSN, mergedOpts, dbIndex, tlsEnabled
+}
+
+func (h *handler) testQueueConnection(c *gin.Context) {
+	if h.deps.QueueManager == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "queue manager not configured"})
+		return
+	}
+	var req queueConnectionPayload
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	drvType := strings.ToLower(strings.TrimSpace(req.Driver))
+	if drvType == "" {
+		drvType = model.QueueDriverRedis
+	}
+
+	var (
+		prevDSN  string
+		prevOpts model.QueueConnectionOptions
+	)
+	if req.ID > 0 {
+		if existing, err := h.deps.Store.GetQueueConnection(c.Request.Context(), req.ID); err == nil {
+			prevDSN, _ = h.deps.QueueManager.DecryptDSN(existing.EncryptedDSN)
+			prevOpts, _ = h.deps.QueueManager.DecryptOptions(existing.EncryptedOptionsJSON)
+			if prevOpts.Host == "" && prevDSN != "" {
+				if ph, pp, pu, ppw, _, _, ok := queue.ParseDSNParts(prevDSN, existing.DBIndex); ok {
+					prevOpts.Host = ph
+					prevOpts.Port = pp
+					prevOpts.Username = pu
+					prevOpts.Password = ppw
+				}
+			}
+		}
+	}
+
+	plainDSN, mergedOpts, dbIndex, tlsEnabled := resolveConnectionInput(req, prevDSN, prevOpts)
+	if err := h.deps.QueueManager.TestConnection(c.Request.Context(), drvType, plainDSN, dbIndex, tlsEnabled, strings.TrimSpace(req.KeyPrefix), mergedOpts); err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"ok": false, "error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
 func (h *handler) listQueueConnections(c *gin.Context) {
@@ -111,13 +188,20 @@ func (h *handler) createQueueConnection(c *gin.Context) {
 	if len(req.DefaultDecoders) == 0 {
 		req.DefaultDecoders = []string{"json_pretty"}
 	}
-	if err := h.deps.QueueManager.ValidateConnectionInput(req.Driver, req.DSN, req.DBIndex, req.TLSEnabled, req.DefaultDecoders); err != nil {
+
+	plainDSN, mergedOpts, dbIndex, tlsEnabled := resolveConnectionInput(req, "", model.QueueConnectionOptions{})
+	if err := h.deps.QueueManager.ValidateConnectionConfig(req.Driver, plainDSN, dbIndex, tlsEnabled, mergedOpts, req.DefaultDecoders); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	encDSN, err := h.deps.QueueManager.EncryptDSN(req.DSN)
+	encDSN, err := h.deps.QueueManager.EncryptDSN(plainDSN)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "encrypt dsn failed"})
+		return
+	}
+	encOpts, err := h.deps.QueueManager.EncryptOptions(mergedOpts)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "encrypt connection options failed"})
 		return
 	}
 
@@ -126,14 +210,15 @@ func (h *handler) createQueueConnection(c *gin.Context) {
 		status = model.QueueConnStatusActive
 	}
 	conn := &model.QueueConnection{
-		Name:            req.Name,
-		Driver:          req.Driver,
-		EncryptedDSN:    encDSN,
-		DBIndex:         req.DBIndex,
-		TLSEnabled:      req.TLSEnabled,
-		KeyPrefix:       strings.TrimSpace(req.KeyPrefix),
-		DefaultDecoders: req.DefaultDecoders,
-		Status:          status,
+		Name:                 req.Name,
+		Driver:               req.Driver,
+		EncryptedDSN:         encDSN,
+		EncryptedOptionsJSON: encOpts,
+		DBIndex:              dbIndex,
+		TLSEnabled:           tlsEnabled,
+		KeyPrefix:            strings.TrimSpace(req.KeyPrefix),
+		DefaultDecoders:      req.DefaultDecoders,
+		Status:               status,
 	}
 	if err := h.deps.Store.CreateQueueConnection(c.Request.Context(), conn); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -186,22 +271,35 @@ func (h *handler) updateQueueConnection(c *gin.Context) {
 		drvType = existing.Driver
 	}
 
-	prevPlain, decErr := h.deps.QueueManager.DecryptDSN(existing.EncryptedDSN)
-	mergedDSN := strings.TrimSpace(req.DSN)
-	if decErr == nil {
-		mergedDSN = queue.MergeMaskedDSN(req.DSN, prevPlain)
+	prevPlain, _ := h.deps.QueueManager.DecryptDSN(existing.EncryptedDSN)
+	prevOpts, _ := h.deps.QueueManager.DecryptOptions(existing.EncryptedOptionsJSON)
+	if prevOpts.Host == "" && prevPlain != "" {
+		if ph, pp, pu, ppw, _, _, ok := queue.ParseDSNParts(prevPlain, existing.DBIndex); ok {
+			prevOpts.Host = ph
+			prevOpts.Port = pp
+			prevOpts.Username = pu
+			prevOpts.Password = ppw
+		}
 	}
+
 	defaultDecoders := req.DefaultDecoders
 	if len(defaultDecoders) == 0 {
 		defaultDecoders = existing.DefaultDecoders
 	}
-	if err := h.deps.QueueManager.ValidateConnectionInput(drvType, mergedDSN, req.DBIndex, req.TLSEnabled, defaultDecoders); err != nil {
+
+	mergedDSN, mergedOpts, dbIndex, tlsEnabled := resolveConnectionInput(req, prevPlain, prevOpts)
+	if err := h.deps.QueueManager.ValidateConnectionConfig(drvType, mergedDSN, dbIndex, tlsEnabled, mergedOpts, defaultDecoders); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	encDSN, err := h.deps.QueueManager.EncryptDSN(mergedDSN)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "encrypt dsn failed"})
+		return
+	}
+	encOpts, err := h.deps.QueueManager.EncryptOptions(mergedOpts)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "encrypt connection options failed"})
 		return
 	}
 
@@ -213,8 +311,9 @@ func (h *handler) updateQueueConnection(c *gin.Context) {
 	existing.Name = name
 	existing.Driver = drvType
 	existing.EncryptedDSN = encDSN
-	existing.DBIndex = req.DBIndex
-	existing.TLSEnabled = req.TLSEnabled
+	existing.EncryptedOptionsJSON = encOpts
+	existing.DBIndex = dbIndex
+	existing.TLSEnabled = tlsEnabled
 	existing.KeyPrefix = strings.TrimSpace(req.KeyPrefix)
 	existing.DefaultDecoders = defaultDecoders
 	existing.Status = status

@@ -54,6 +54,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("[center] load config failed: %v", err)
 	}
+	if cfg.Auth.JWTSecret == "sc-dev-jwt-secret-change-in-production" || cfg.Auth.MasterKey == "sc-dev-master-key-change-in-production" {
+		log.Printf("[center] WARNING: using default dev JWT/MasterKey; configure SC_JWT_SECRET and SC_MASTER_KEY in .env or environment before production use")
+	}
 
 	st, err := store.Open(cfg.Database.Driver, cfg.Database.DSN)
 	if err != nil {

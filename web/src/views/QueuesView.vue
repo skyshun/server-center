@@ -18,6 +18,8 @@ import {
   NInputNumber,
   NModal,
   NPopconfirm,
+  NRadioButton,
+  NRadioGroup,
   NSelect,
   NSpace,
   NStatistic,
@@ -42,12 +44,14 @@ import {
   apiPreviewQueueDecode,
   apiPurgeQueue,
   apiReplayQueueDLQ,
+  apiTestQueueConnection,
   apiUpdateQueueConnection,
   apiUpdateQueuePipeline,
   type DecodedQueueMessage,
   type DecodedView,
   type EnrichedQueueStats,
   type QueueConnection,
+  type QueueConnectionSavePayload,
   type QueuePipeline,
 } from '@/api/client';
 import { onRealtimeEvent } from '@/composables/useRealtimeStream';
@@ -85,25 +89,41 @@ const totalReady = computed(() => queueStats.value.reduce((s, q) => s + q.ready_
 const totalDelayed = computed(() => queueStats.value.reduce((s, q) => s + q.delayed_count, 0));
 const totalDLQ = computed(() => queueStats.value.reduce((s, q) => s + q.dead_letter_count, 0));
 
-// --- Connection Modal ---
+// --- Connection Modal (Regular / SSL-TLS / SSH Tunnel) ---
 const connModalOpen = ref(false);
+const connModalTab = ref<'basic' | 'tls' | 'ssh'>('basic');
 const connEditingId = ref<number | null>(null);
 const connSaving = ref(false);
-const connForm = reactive({
+const connTesting = ref(false);
+const connTestFeedback = ref<{ ok: boolean; text: string } | null>(null);
+const dsnImportText = ref('');
+const connForm: any = reactive({
   name: '',
   driver: 'redis',
-  dsn: 'redis://127.0.0.1:6379/0',
+  host: '127.0.0.1',
+  port: 6379,
+  username: '',
+  password: '',
   db_index: 0,
   tls_enabled: false,
+  tls_insecure_skip_verify: false,
   key_prefix: '',
   default_decoders: ['json_pretty'] as string[],
+  ssh_enabled: false,
+  ssh_host: '',
+  ssh_port: 22,
+  ssh_username: 'root',
+  ssh_auth_type: 'password' as 'password' | 'private_key',
+  ssh_password: '',
+  ssh_private_key: '',
+  ssh_passphrase: '',
 });
 
 // --- Pipeline Modal ---
 const pipeModalOpen = ref(false);
 const pipeEditingId = ref<number | null>(null);
 const pipeSaving = ref(false);
-const pipeForm = reactive({
+const pipeForm: any = reactive({
   queue_pattern: '',
   queue_layout: 'laravel_redis',
   dlq_name: '',
@@ -193,56 +213,170 @@ onUnmounted(() => {
 
 function openCreateConn() {
   connEditingId.value = null;
+  connModalTab.value = 'basic';
+  connTestFeedback.value = null;
+  dsnImportText.value = '';
   connForm.name = '';
   connForm.driver = 'redis';
-  connForm.dsn = 'redis://127.0.0.1:6379/0';
+  connForm.host = '127.0.0.1';
+  connForm.port = 6379;
+  connForm.username = '';
+  connForm.password = '';
   connForm.db_index = 0;
   connForm.tls_enabled = false;
+  connForm.tls_insecure_skip_verify = false;
   connForm.key_prefix = '';
   connForm.default_decoders = ['json_pretty'];
+  connForm.ssh_enabled = false;
+  connForm.ssh_host = '';
+  connForm.ssh_port = 22;
+  connForm.ssh_username = 'root';
+  connForm.ssh_auth_type = 'password';
+  connForm.ssh_password = '';
+  connForm.ssh_private_key = '';
+  connForm.ssh_passphrase = '';
   connModalOpen.value = true;
 }
 
 function openEditConn(conn: QueueConnection) {
   connEditingId.value = conn.id;
+  connModalTab.value = 'basic';
+  connTestFeedback.value = null;
+  dsnImportText.value = '';
   connForm.name = conn.name;
   connForm.driver = conn.driver;
-  connForm.dsn = conn.masked_dsn || '';
+  connForm.host = conn.options?.host || '127.0.0.1';
+  connForm.port = conn.options?.port || 6379;
+  connForm.username = conn.options?.username || '';
+  connForm.password = conn.options?.password || '';
   connForm.db_index = conn.db_index;
   connForm.tls_enabled = conn.tls_enabled;
+  connForm.tls_insecure_skip_verify = Boolean(conn.options?.tls_insecure_skip_verify);
   connForm.key_prefix = conn.key_prefix;
   connForm.default_decoders = [...(conn.default_decoders || ['json_pretty'])];
+  const ssh = conn.options?.ssh;
+  connForm.ssh_enabled = Boolean(ssh?.enabled);
+  connForm.ssh_host = ssh?.host || '';
+  connForm.ssh_port = ssh?.port || 22;
+  connForm.ssh_username = ssh?.username || 'root';
+  connForm.ssh_auth_type = ssh?.auth_type === 'private_key' ? 'private_key' : 'password';
+  connForm.ssh_password = ssh?.password || '';
+  connForm.ssh_private_key = ssh?.private_key || '';
+  connForm.ssh_passphrase = ssh?.passphrase || '';
   connModalOpen.value = true;
+}
+
+function importFromDSN() {
+  const raw = dsnImportText.value.trim();
+  if (!raw) return;
+  try {
+    const normalized = raw.includes('://') ? raw : `redis://${raw}`;
+    const u = new URL(normalized);
+    if (u.hostname) connForm.host = u.hostname;
+    if (u.port) connForm.port = Number(u.port) || 6379;
+    connForm.username = decodeURIComponent(u.username || '');
+    connForm.password = decodeURIComponent(u.password || '');
+    const dbStr = u.pathname.replace(/^\/+/, '');
+    if (dbStr && !Number.isNaN(Number(dbStr))) connForm.db_index = Number(dbStr);
+    if (u.protocol === 'rediss:') connForm.tls_enabled = true;
+    message.success('已从 DSN 解析并填充至常规配置');
+  } catch {
+    message.warning('DSN 格式无法解析，示例：redis://:password@172.16.0.50:10001/0');
+  }
+}
+
+function handleSSHKeyFile(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const f = input.files?.[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    connForm.ssh_private_key = typeof reader.result === 'string' ? reader.result : '';
+    message.success(`已载入私钥文件：${f.name}`);
+  };
+  reader.readAsText(f);
+}
+
+function buildConnPayload(): QueueConnectionSavePayload {
+  return {
+    id: connEditingId.value ?? undefined,
+    name: connForm.name.trim(),
+    driver: connForm.driver,
+    db_index: connForm.db_index,
+    tls_enabled: connForm.tls_enabled,
+    key_prefix: connForm.key_prefix.trim(),
+    default_decoders: connForm.default_decoders,
+    options: {
+      host: connForm.host.trim(),
+      port: connForm.port || 6379,
+      username: connForm.username.trim(),
+      password: connForm.password,
+      tls_insecure_skip_verify: connForm.tls_insecure_skip_verify,
+      ssh: {
+        enabled: connForm.ssh_enabled,
+        host: connForm.ssh_host.trim(),
+        port: connForm.ssh_port || 22,
+        username: connForm.ssh_username.trim(),
+        auth_type: connForm.ssh_auth_type,
+        password: connForm.ssh_auth_type === 'password' ? connForm.ssh_password : '',
+        private_key: connForm.ssh_auth_type === 'private_key' ? connForm.ssh_private_key : '',
+        passphrase: connForm.ssh_auth_type === 'private_key' ? connForm.ssh_passphrase : '',
+      },
+    },
+  };
+}
+
+async function handleTestConnInModal() {
+  if (!connForm.host.trim()) {
+    message.warning('请填写 Redis 主机地址');
+    return;
+  }
+  if (connForm.ssh_enabled && (!connForm.ssh_host.trim() || !connForm.ssh_username.trim())) {
+    connModalTab.value = 'ssh';
+    message.warning('启用 SSH 隧道时必须填写 SSH 主机地址与用户名');
+    return;
+  }
+  connTesting.value = true;
+  connTestFeedback.value = null;
+  try {
+    const res = await apiTestQueueConnection(buildConnPayload());
+    if (res.ok) {
+      connTestFeedback.value = { ok: true, text: '连接测试通过 (PING → PONG)' };
+      message.success('连接测试通过 (PONG)');
+    } else {
+      connTestFeedback.value = { ok: false, text: res.error || '连接失败' };
+    }
+  } catch (err: unknown) {
+    connTestFeedback.value = { ok: false, text: extractErr(err, '连接测试失败') };
+  } finally {
+    connTesting.value = false;
+  }
 }
 
 async function submitConn() {
   if (!connForm.name.trim()) {
+    connModalTab.value = 'basic';
     message.warning('请输入连接名称');
+    return;
+  }
+  if (!connForm.host.trim()) {
+    connModalTab.value = 'basic';
+    message.warning('请填写 Redis 主机地址');
+    return;
+  }
+  if (connForm.ssh_enabled && (!connForm.ssh_host.trim() || !connForm.ssh_username.trim())) {
+    connModalTab.value = 'ssh';
+    message.warning('启用 SSH 隧道时必须填写 SSH 主机地址与用户名');
     return;
   }
   connSaving.value = true;
   try {
+    const payload = buildConnPayload();
     if (connEditingId.value) {
-      await apiUpdateQueueConnection(connEditingId.value, {
-        name: connForm.name.trim(),
-        driver: connForm.driver,
-        dsn: connForm.dsn.trim(),
-        db_index: connForm.db_index,
-        tls_enabled: connForm.tls_enabled,
-        key_prefix: connForm.key_prefix.trim(),
-        default_decoders: connForm.default_decoders,
-      });
-      message.success('队列连接已更新（凭据已 AES-256-GCM 加密存储）');
+      await apiUpdateQueueConnection(connEditingId.value, payload);
+      message.success('队列连接已更新（Redis 与 SSH 凭据均已 AES-256-GCM 加密存储）');
     } else {
-      const created = await apiCreateQueueConnection({
-        name: connForm.name.trim(),
-        driver: connForm.driver,
-        dsn: connForm.dsn.trim(),
-        db_index: connForm.db_index,
-        tls_enabled: connForm.tls_enabled,
-        key_prefix: connForm.key_prefix.trim(),
-        default_decoders: connForm.default_decoders,
-      });
+      const created = await apiCreateQueueConnection(payload);
       selectedConnId.value = created.id;
       message.success('队列连接创建成功');
     }
@@ -652,6 +786,12 @@ const statsColumns: DataTableColumns<EnrichedQueueStats> = [
           >
             {{ activeConn.status }}
           </NTag>
+          <NTag v-if="activeConn?.options?.ssh?.enabled" type="info" size="small" :bordered="false">
+            SSH 隧道: {{ activeConn.options.ssh.host }}:{{ activeConn.options.ssh.port || 22 }}
+          </NTag>
+          <NTag v-if="activeConn?.tls_enabled" type="warning" size="small" :bordered="false">
+            TLS
+          </NTag>
           <span v-if="activeConn?.masked_dsn" class="mono-dim">{{ activeConn.masked_dsn }}</span>
         </NSpace>
 
@@ -951,44 +1091,186 @@ const statsColumns: DataTableColumns<EnrichedQueueStats> = [
       </NDrawerContent>
     </NDrawer>
 
-    <!-- Create/Edit Connection Modal -->
+    <!-- Create/Edit Connection Modal (Multi-Tab: Regular / SSL-TLS / SSH Tunnel) -->
     <NModal
       v-model:show="connModalOpen"
       preset="card"
       :title="connEditingId ? '编辑队列连接' : '新建 Redis 队列连接'"
-      style="width: 520px"
+      style="width: 600px"
     >
-      <NForm label-placement="left" label-width="100">
-        <NFormItem label="连接名称" required>
-          <NInput v-model:value="connForm.name" placeholder="如 prod-redis-orders" />
-        </NFormItem>
-        <NFormItem label="中间件驱动">
-          <NSelect
-            v-model:value="connForm.driver"
-            :options="[{ label: 'Redis (List / Stream / ZSet)', value: 'redis' }]"
-          />
-        </NFormItem>
-        <NFormItem label="连接 DSN" required>
-          <NInput v-model:value="connForm.dsn" placeholder="redis://[:password]@127.0.0.1:6379/0" />
-        </NFormItem>
-        <NFormItem label="DB 索引">
-          <NInputNumber v-model:value="connForm.db_index" :min="0" :max="15" />
-        </NFormItem>
-        <NFormItem label="启用 TLS">
-          <NSwitch v-model:value="connForm.tls_enabled" />
-        </NFormItem>
-        <NFormItem label="Key 前缀">
-          <NInput v-model:value="connForm.key_prefix" placeholder="可选，如 laravel_database_" />
-        </NFormItem>
-        <NFormItem label="默认解码链">
-          <NSelect v-model:value="connForm.default_decoders" multiple :options="decoderOptions" />
-        </NFormItem>
-      </NForm>
+      <NTabs v-model:value="connModalTab" type="line" animated>
+        <NTabPane name="basic" tab="常规配置">
+          <NForm label-placement="left" label-width="100" style="margin-top: 8px">
+            <NFormItem label="连接名称" required>
+              <NInput v-model:value="connForm.name" placeholder="如 线上订单 Redis (.50)" />
+            </NFormItem>
+            <NFormItem label="中间件驱动">
+              <NSelect
+                v-model:value="connForm.driver"
+                :options="[{ label: 'Redis (List / Stream / ZSet)', value: 'redis' }]"
+              />
+            </NFormItem>
+            <NFormItem label="连接地址" required>
+              <div style="display: flex; gap: 8px; width: 100%; align-items: center">
+                <NInput
+                  v-model:value="connForm.host"
+                  placeholder="内网或直连主机，如 172.16.0.50"
+                  style="flex: 1"
+                />
+                <span style="color: #64748b">:</span>
+                <NInputNumber
+                  v-model:value="connForm.port"
+                  :min="1"
+                  :max="65535"
+                  style="width: 130px"
+                />
+              </div>
+            </NFormItem>
+            <NFormItem label="密码">
+              <NInput
+                v-model:value="connForm.password"
+                type="password"
+                show-password-on="click"
+                placeholder="Redis 密码（支持任意特殊字符；编辑时保持 ****** 则不修改）"
+              />
+            </NFormItem>
+            <NFormItem label="用户名">
+              <NInput
+                v-model:value="connForm.username"
+                placeholder="（可选）Redis 6+ ACL 用户名，普通密码认证留空"
+              />
+            </NFormItem>
+            <NFormItem label="DB 索引">
+              <NInputNumber v-model:value="connForm.db_index" :min="0" :max="15" />
+            </NFormItem>
+            <NFormItem label="Key 前缀">
+              <NInput
+                v-model:value="connForm.key_prefix"
+                placeholder="可选，如 laravel_database_"
+              />
+            </NFormItem>
+            <NFormItem label="默认解码链">
+              <NSelect
+                v-model:value="connForm.default_decoders"
+                multiple
+                :options="decoderOptions"
+              />
+            </NFormItem>
+            <NFormItem label="DSN 快捷导入">
+              <div style="display: flex; gap: 8px; width: 100%">
+                <NInput
+                  v-model:value="dsnImportText"
+                  size="small"
+                  placeholder="可选：粘贴 redis://:pass@host:port/0 自动拆分填充"
+                />
+                <NButton size="small" secondary @click="importFromDSN">解析填充</NButton>
+              </div>
+            </NFormItem>
+          </NForm>
+        </NTabPane>
+
+        <NTabPane name="tls" tab="SSL/TLS">
+          <NForm label-placement="left" label-width="130" style="margin-top: 12px">
+            <NFormItem label="启用 SSL/TLS">
+              <NSwitch v-model:value="connForm.tls_enabled" />
+            </NFormItem>
+            <NFormItem v-if="connForm.tls_enabled" label="跳过证书校验">
+              <NSwitch v-model:value="connForm.tls_insecure_skip_verify" />
+              <span style="margin-left: 10px; font-size: 12px; color: #94a3b8"
+                >适用于内网自签名证书</span
+              >
+            </NFormItem>
+          </NForm>
+        </NTabPane>
+
+        <NTabPane name="ssh" :tab="connForm.ssh_enabled ? 'SSH 隧道 (已启用)' : 'SSH 隧道'">
+          <NAlert type="info" :bordered="false" style="margin: 8px 0 12px">
+            开启后将先通过 SSH 跳板机建立加密隧道，再由跳板机访问「常规配置」中填写的内网 Redis
+            地址（如 <code>172.xx.x.50:10001</code>）。
+          </NAlert>
+          <NForm label-placement="left" label-width="100">
+            <NFormItem label="启用SSH隧道">
+              <NSwitch v-model:value="connForm.ssh_enabled" />
+            </NFormItem>
+            <template v-if="connForm.ssh_enabled">
+              <NFormItem label="SSH 地址" required>
+                <div style="display: flex; gap: 8px; width: 100%; align-items: center">
+                  <NInput
+                    v-model:value="connForm.ssh_host"
+                    placeholder="跳板机公网 IP 或域名，如 59.63.165.50"
+                    style="flex: 1"
+                  />
+                  <span style="color: #64748b">:</span>
+                  <NInputNumber
+                    v-model:value="connForm.ssh_port"
+                    :min="1"
+                    :max="65535"
+                    style="width: 120px"
+                  />
+                </div>
+              </NFormItem>
+              <NFormItem label="SSH 用户名" required>
+                <NInput v-model:value="connForm.ssh_username" placeholder="如 root / ubuntu" />
+              </NFormItem>
+              <NFormItem label="认证方式">
+                <NRadioGroup v-model:value="connForm.ssh_auth_type">
+                  <NRadioButton value="password">密码认证</NRadioButton>
+                  <NRadioButton value="private_key">私钥认证 (PEM)</NRadioButton>
+                </NRadioGroup>
+              </NFormItem>
+              <NFormItem v-if="connForm.ssh_auth_type === 'password'" label="SSH 密码" required>
+                <NInput
+                  v-model:value="connForm.ssh_password"
+                  type="password"
+                  show-password-on="click"
+                  placeholder="SSH 登录密码（AES-256-GCM 加密存储）"
+                />
+              </NFormItem>
+              <template v-else>
+                <NFormItem label="导入私钥文件">
+                  <input type="file" accept=".pem,.key,.ppk,*" @change="handleSSHKeyFile" />
+                </NFormItem>
+                <NFormItem label="私钥内容" required>
+                  <NInput
+                    v-model:value="connForm.ssh_private_key"
+                    type="textarea"
+                    :rows="4"
+                    placeholder="粘贴 -----BEGIN OPENSSH PRIVATE KEY----- 或 RSA PEM 私钥（编辑时保持 ****** 不修改）"
+                  />
+                </NFormItem>
+                <NFormItem label="私钥口令">
+                  <NInput
+                    v-model:value="connForm.ssh_passphrase"
+                    type="password"
+                    show-password-on="click"
+                    placeholder="（可选）私钥加密口令 Passphrase"
+                  />
+                </NFormItem>
+              </template>
+            </template>
+          </NForm>
+        </NTabPane>
+      </NTabs>
+
+      <NAlert
+        v-if="connTestFeedback"
+        :type="connTestFeedback.ok ? 'success' : 'error'"
+        :bordered="false"
+        style="margin-top: 12px"
+      >
+        {{ connTestFeedback.text }}
+      </NAlert>
+
       <template #footer>
-        <NSpace justify="end">
-          <NButton @click="connModalOpen = false">取消</NButton>
-          <NButton type="primary" :loading="connSaving" @click="submitConn">保存连接</NButton>
-        </NSpace>
+        <div style="display: flex; justify-content: space-between; align-items: center">
+          <NButton secondary type="info" :loading="connTesting" @click="handleTestConnInModal">
+            测试连接
+          </NButton>
+          <NSpace>
+            <NButton @click="connModalOpen = false">取消</NButton>
+            <NButton type="primary" :loading="connSaving" @click="submitConn">保存连接</NButton>
+          </NSpace>
+        </div>
       </template>
     </NModal>
 

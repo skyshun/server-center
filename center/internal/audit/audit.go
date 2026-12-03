@@ -36,6 +36,7 @@ var sensitiveKeyFragments = []string{
 	"api_key",
 	"apikey",
 	"private_key",
+	"passphrase",
 	"dsn",
 	"encrypted_config",
 	"credential",

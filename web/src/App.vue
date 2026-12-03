@@ -78,7 +78,7 @@ const menuOptions: MenuOption[] = [
   { label: '异构队列中心', key: '/queues', icon: renderIcon(LayersOutline) },
   { label: '告警中心', key: '/alerts', icon: renderIcon(NotificationsOutline) },
   { label: '灰度版本发布', key: '/releases', icon: renderIcon(CloudUploadOutline) },
-  { label: '审计与 RBAC', key: '/audit-rbac', icon: renderIcon(ShieldCheckmarkOutline) },
+  { label: '审计与权限', key: '/audit-rbac', icon: renderIcon(ShieldCheckmarkOutline) },
 ];
 
 const isLoginPage = computed(() => route.path === '/login');

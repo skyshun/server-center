@@ -3,11 +3,14 @@ package queue
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -125,12 +128,20 @@ func NewManager(opts Options) *Manager {
 func defaultDriverFactory(conn *model.QueueConnection, plainDSN string) (queuedriver.QueueDriver, error) {
 	switch strings.ToLower(strings.TrimSpace(conn.Driver)) {
 	case "", model.QueueDriverRedis:
-		return redisdriver.NewDriver(redisdriver.Options{
+		opts := redisdriver.Options{
 			DSN:        plainDSN,
 			DBIndex:    conn.DBIndex,
 			TLSEnabled: conn.TLSEnabled,
 			KeyPrefix:  conn.KeyPrefix,
-		})
+		}
+		if conn.Options != nil {
+			opts.TLSInsecureSkipVerify = conn.Options.TLSInsecureSkipVerify
+			if conn.Options.SSH.Enabled {
+				sshCopy := conn.Options.SSH
+				opts.SSH = &sshCopy
+			}
+		}
+		return redisdriver.NewDriver(opts)
 	default:
 		return nil, fmt.Errorf("queue: unsupported driver %q", conn.Driver)
 	}
@@ -174,8 +185,148 @@ func (m *Manager) DecryptDSN(encrypted string) (string, error) {
 	return crypto.DecryptString(m.masterKey, encrypted)
 }
 
+// EncryptOptions encrypts structured connection options (including Redis password and SSH credentials) with AES-256-GCM.
+func (m *Manager) EncryptOptions(opts model.QueueConnectionOptions) (string, error) {
+	raw, err := json.Marshal(opts)
+	if err != nil {
+		return "", err
+	}
+	return crypto.EncryptString(m.masterKey, string(raw))
+}
+
+// DecryptOptions decrypts structured connection options stored in QueueConnection.EncryptedOptionsJSON.
+func (m *Manager) DecryptOptions(encrypted string) (model.QueueConnectionOptions, error) {
+	var opts model.QueueConnectionOptions
+	if strings.TrimSpace(encrypted) == "" {
+		return opts, nil
+	}
+	plain, err := crypto.DecryptString(m.masterKey, encrypted)
+	if err != nil {
+		return opts, err
+	}
+	if err := json.Unmarshal([]byte(plain), &opts); err != nil {
+		return opts, err
+	}
+	return opts, nil
+}
+
+// BuildDSNFromParts constructs a properly URL-encoded redis:// or rediss:// URI from discrete fields,
+// safely handling passwords containing special characters (@, #, :, /, ?, %).
+func BuildDSNFromParts(host string, port int, username, password string, dbIndex int, tlsEnabled bool) string {
+	host = strings.TrimSpace(host)
+	if port <= 0 {
+		port = 6379
+	}
+	if dbIndex < 0 {
+		dbIndex = 0
+	}
+	scheme := "redis"
+	if tlsEnabled {
+		scheme = "rediss"
+	}
+	u := &url.URL{
+		Scheme: scheme,
+		Host:   net.JoinHostPort(host, strconv.Itoa(port)),
+		Path:   "/" + strconv.Itoa(dbIndex),
+	}
+	username = strings.TrimSpace(username)
+	if password != "" {
+		u.User = url.UserPassword(username, password)
+	} else if username != "" {
+		u.User = url.User(username)
+	}
+	return u.String()
+}
+
+// ParseDSNParts extracts discrete host/port/username/password/db/tls components from a raw Redis DSN.
+func ParseDSNParts(rawDSN string, fallbackDB int) (host string, port int, username, password string, dbIndex int, tlsEnabled bool, ok bool) {
+	trimmed := strings.TrimSpace(rawDSN)
+	if trimmed == "" {
+		return "", 0, "", "", fallbackDB, false, false
+	}
+	candidate := trimmed
+	if !strings.Contains(candidate, "://") {
+		candidate = "redis://" + candidate
+	}
+	u, err := url.Parse(candidate)
+	if err != nil || u.Hostname() == "" {
+		return "", 0, "", "", fallbackDB, false, false
+	}
+	host = u.Hostname()
+	port = 6379
+	if pStr := u.Port(); pStr != "" {
+		if pNum, err := strconv.Atoi(pStr); err == nil && pNum > 0 {
+			port = pNum
+		}
+	}
+	if u.User != nil {
+		username = u.User.Username()
+		if pw, has := u.User.Password(); has {
+			password = pw
+		}
+	}
+	dbIndex = fallbackDB
+	if p := strings.Trim(u.Path, "/"); p != "" {
+		if dbNum, err := strconv.Atoi(p); err == nil && dbNum >= 0 {
+			dbIndex = dbNum
+		}
+	}
+	tlsEnabled = strings.EqualFold(u.Scheme, "rediss")
+	return host, port, username, password, dbIndex, tlsEnabled, true
+}
+
+// MaskConnectionOptions returns a copy of opts with all secrets replaced by "******".
+func MaskConnectionOptions(opts model.QueueConnectionOptions) *model.QueueConnectionOptions {
+	cp := opts
+	if cp.Password != "" {
+		cp.Password = maskedSecretPlaceholder
+	}
+	if cp.SSH.Password != "" {
+		cp.SSH.Password = maskedSecretPlaceholder
+	}
+	if cp.SSH.PrivateKey != "" {
+		cp.SSH.PrivateKey = maskedSecretPlaceholder
+	}
+	if cp.SSH.Passphrase != "" {
+		cp.SSH.Passphrase = maskedSecretPlaceholder
+	}
+	return &cp
+}
+
+// MergeMaskedOptions preserves previously stored plaintext secrets whenever incoming values are empty or "******".
+func MergeMaskedOptions(incoming, previous model.QueueConnectionOptions) model.QueueConnectionOptions {
+	out := incoming
+	if out.Password == "" || out.Password == maskedSecretPlaceholder {
+		out.Password = previous.Password
+	}
+	if out.SSH.Enabled {
+		if out.SSH.Port <= 0 {
+			if previous.SSH.Port > 0 {
+				out.SSH.Port = previous.SSH.Port
+			} else {
+				out.SSH.Port = 22
+			}
+		}
+		if out.SSH.Password == "" || out.SSH.Password == maskedSecretPlaceholder {
+			out.SSH.Password = previous.SSH.Password
+		}
+		if out.SSH.PrivateKey == "" || out.SSH.PrivateKey == maskedSecretPlaceholder {
+			out.SSH.PrivateKey = previous.SSH.PrivateKey
+		}
+		if out.SSH.Passphrase == "" || out.SSH.Passphrase == maskedSecretPlaceholder {
+			out.SSH.Passphrase = previous.SSH.Passphrase
+		}
+	}
+	return out
+}
+
 // ValidateConnectionInput validates driver type, DSN syntax, and default decoder names.
 func (m *Manager) ValidateConnectionInput(driverType, plainDSN string, dbIndex int, tlsEnabled bool, decoders []string) error {
+	return m.ValidateConnectionConfig(driverType, plainDSN, dbIndex, tlsEnabled, model.QueueConnectionOptions{}, decoders)
+}
+
+// ValidateConnectionConfig validates driver type, DSN syntax, optional SSH tunnel config, and decoder names.
+func (m *Manager) ValidateConnectionConfig(driverType, plainDSN string, dbIndex int, tlsEnabled bool, opts model.QueueConnectionOptions, decoders []string) error {
 	driverType = strings.ToLower(strings.TrimSpace(driverType))
 	if driverType == "" {
 		driverType = model.QueueDriverRedis
@@ -185,6 +336,9 @@ func (m *Manager) ValidateConnectionInput(driverType, plainDSN string, dbIndex i
 		if _, err := redisdriver.ParseDSN(plainDSN, dbIndex, tlsEnabled); err != nil {
 			return err
 		}
+		if err := redisdriver.ValidateSSHConfig(opts.SSH); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("unsupported queue driver %q (supported: redis)", driverType)
 	}
@@ -192,6 +346,29 @@ func (m *Manager) ValidateConnectionInput(driverType, plainDSN string, dbIndex i
 		return err
 	}
 	return nil
+}
+
+// TestConnection dials and PINGs a broker using temporary credentials/SSH tunnel without persisting state.
+func (m *Manager) TestConnection(ctx context.Context, driverType, plainDSN string, dbIndex int, tlsEnabled bool, keyPrefix string, opts model.QueueConnectionOptions) error {
+	if err := m.ValidateConnectionConfig(driverType, plainDSN, dbIndex, tlsEnabled, opts, nil); err != nil {
+		return err
+	}
+	conn := &model.QueueConnection{
+		Driver:     driverType,
+		DBIndex:    dbIndex,
+		TLSEnabled: tlsEnabled,
+		KeyPrefix:  keyPrefix,
+		Options:    &opts,
+	}
+	drv, err := m.factory(conn, plainDSN)
+	if err != nil {
+		return err
+	}
+	defer drv.Close()
+
+	testCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return drv.Ping(testCtx)
 }
 
 // ValidatePipelineInput validates queue pattern, layout, and decoder chain names.
@@ -210,21 +387,39 @@ func (m *Manager) ValidatePipelineInput(pattern, layout string, chain []string) 
 	return nil
 }
 
-// HydrateConnectionMasked populates MaskedDSN (redacting password as ******) on a QueueConnection for API responses.
+// HydrateConnectionMasked populates MaskedDSN and masked Options (redacting all secrets as ******) for API responses.
 func (m *Manager) HydrateConnectionMasked(conn *model.QueueConnection) {
 	if conn == nil {
 		return
 	}
 	conn.Hydrate()
-	if conn.EncryptedDSN == "" {
-		return
+	var plainDSN string
+	if conn.EncryptedDSN != "" {
+		if plain, err := m.DecryptDSN(conn.EncryptedDSN); err != nil {
+			conn.MaskedDSN = maskedSecretPlaceholder
+		} else {
+			plainDSN = plain
+			conn.MaskedDSN = MaskDSN(plain)
+		}
 	}
-	plain, err := m.DecryptDSN(conn.EncryptedDSN)
-	if err != nil {
-		conn.MaskedDSN = maskedSecretPlaceholder
-		return
+	var opts model.QueueConnectionOptions
+	if conn.EncryptedOptionsJSON != "" {
+		if decOpts, err := m.DecryptOptions(conn.EncryptedOptionsJSON); err == nil {
+			opts = decOpts
+		}
 	}
-	conn.MaskedDSN = MaskDSN(plain)
+	// Backfill structured host/port/username/password from DSN for connections created before structured options existed.
+	if opts.Host == "" && plainDSN != "" {
+		if h, p, u, pw, _, _, ok := ParseDSNParts(plainDSN, conn.DBIndex); ok {
+			opts.Host = h
+			opts.Port = p
+			opts.Username = u
+			opts.Password = pw
+		}
+	}
+	if opts.Host != "" || opts.SSH.Enabled || opts.TLSInsecureSkipVerify {
+		conn.Options = MaskConnectionOptions(opts)
+	}
 }
 
 // MaskDSN replaces any password component in a broker URI with ****** while keeping host/port/db readable.
@@ -309,8 +504,14 @@ func (m *Manager) getDriver(ctx context.Context, connID uint64) (queuedriver.Que
 	if err != nil {
 		return nil, conn, fmt.Errorf("decrypt queue dsn failed: %w", err)
 	}
+	if conn.EncryptedOptionsJSON != "" {
+		if decOpts, err := m.DecryptOptions(conn.EncryptedOptionsJSON); err == nil {
+			conn.Options = &decOpts
+		}
+	}
 
 	created, err := m.factory(conn, plainDSN)
+	conn.Options = nil // Never leave plaintext options attached to returned model.
 	if err != nil {
 		return nil, conn, err
 	}

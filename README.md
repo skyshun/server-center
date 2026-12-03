@@ -53,6 +53,28 @@ server-center/
 
 ## 本地快速启动（Windows 11 / Linux）
 
+### 调试模式启动方式
+
+1. 终端 1：启动 Control Center（后端 API + gRPC + 内置 SQLite）
+
+```bash
+go run ./center/cmd/center
+```
+
+2. 终端 2：启动 Node Agent（连接本地 Center + 自动启用 MockDriver）
+
+```bash
+$env:SC_AGENT_GRPC_ADDR = "127.0.0.1:9090"
+$env:SC_AGENT_BOOTSTRAP_TOKEN = "bt_dev_default_token"
+go run ./agent/cmd/agent
+```
+
+3. 终端 3：启动 Vue 3 Vite 热重载前端
+
+```bash
+pnpm --dir web dev
+```
+
 ### 1. 一键构建（前端内嵌 + 静态交叉编译）
 
 ```powershell

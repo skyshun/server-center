@@ -224,6 +224,20 @@ func (d *SupervisorDriver) WriteConfig(ctx context.Context, fileName string, con
 	return nil
 }
 
+// DeleteConfig validates and removes a managed Supervisor config file inside ConfDir,
+// then runs Reload (supervisorctl reread + update: stops & removes dropped groups immediately).
+func (d *SupervisorDriver) DeleteConfig(ctx context.Context, fileName string, autoReload bool) error {
+	if _, err := processdriver.DeleteConfigAtomic(d.cfg.ConfDir, fileName); err != nil {
+		return err
+	}
+	if autoReload {
+		if _, _, _, err := d.Reload(ctx); err != nil {
+			return fmt.Errorf("config deleted but reload failed: %w", err)
+		}
+	}
+	return nil
+}
+
 // ResolveLogPath resolves the host stdout or stderr logfile path of a managed process.
 func (d *SupervisorDriver) ResolveLogPath(ctx context.Context, name string, stream string) (string, error) {
 	name = strings.TrimSpace(name)

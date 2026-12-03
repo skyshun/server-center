@@ -12,15 +12,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"server-center/pkg/queuedriver"
 )
 
-// Options configures the centralized Redis connection pool and key conventions.
+// Options configures the centralized Redis connection pool, TLS, and optional SSH bastion tunnel.
 type Options struct {
 	DSN                   string
 	DBIndex               int
 	TLSEnabled            bool
 	TLSInsecureSkipVerify bool
 	KeyPrefix             string
+	SSH                   *queuedriver.SSHConfig
 	DialTimeout           time.Duration
 	ReadTimeout           time.Duration
 	WriteTimeout          time.Duration
@@ -28,6 +31,7 @@ type Options struct {
 	MaxOpen               int
 	IdleTimeout           time.Duration
 	// Optional custom dialer (useful for proxies, tunnels, or in-memory net.Pipe tests).
+	// When SSH.Enabled is true, DialContext is used to dial the SSH bastion host instead of Redis directly.
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
@@ -112,6 +116,7 @@ type connPool struct {
 	maxOpen               int
 	tlsInsecureSkipVerify bool
 	dialContext           func(ctx context.Context, network, addr string) (net.Conn, error)
+	tunnel                *sshTunnel
 
 	sem    chan struct{}
 	mu     sync.Mutex
@@ -152,6 +157,17 @@ func newConnPool(opts Options) (*connPool, error) {
 		maxIdle = maxOpen
 	}
 
+	dialFn := opts.DialContext
+	var tunnel *sshTunnel
+	if opts.SSH != nil && opts.SSH.Enabled {
+		var err error
+		tunnel, err = newSSHTunnel(*opts.SSH, dialTimeout, opts.DialContext)
+		if err != nil {
+			return nil, err
+		}
+		dialFn = tunnel.DialContext
+	}
+
 	return &connPool{
 		cfg:                   cfg,
 		dialTimeout:           dialTimeout,
@@ -161,7 +177,8 @@ func newConnPool(opts Options) (*connPool, error) {
 		maxIdle:               maxIdle,
 		maxOpen:               maxOpen,
 		tlsInsecureSkipVerify: opts.TLSInsecureSkipVerify,
-		dialContext:           opts.DialContext,
+		dialContext:           dialFn,
+		tunnel:                tunnel,
 		sem:                   make(chan struct{}, maxOpen),
 	}, nil
 }
@@ -179,6 +196,9 @@ func (p *connPool) Close() error {
 
 	for _, c := range conns {
 		c.close()
+	}
+	if p.tunnel != nil {
+		_ = p.tunnel.Close()
 	}
 	return nil
 }

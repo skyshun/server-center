@@ -20,6 +20,13 @@ func TestStoreSQLiteNodesTokensAndCASConvergence(t *testing.T) {
 	if err := st.SeedDefaults(ctx, "admin", "secret123", "bt_initial_token"); err != nil {
 		t.Fatalf("SeedDefaults failed: %v", err)
 	}
+	// Idempotent second call when users already exist must not create duplicate users.
+	if err := st.SeedDefaults(ctx, "other-admin", "secret123", ""); err != nil {
+		t.Fatalf("second SeedDefaults failed: %v", err)
+	}
+	if _, err := st.GetUserByUsername(ctx, "other-admin"); err == nil {
+		t.Fatalf("SeedDefaults must not create new default admin when users table is non-empty")
+	}
 
 	// Bootstrap token validation & max_uses enforcement
 	tok, err := st.CreateBootstrapToken(ctx, "one-shot", "bt_oneshot_xyz", map[string]string{"env": "prod"}, 1, nil, "admin")

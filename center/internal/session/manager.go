@@ -254,16 +254,6 @@ func (m *Manager) HandleCommandResult(ctx context.Context, nodeID string, res *s
 		return
 	}
 
-	if len(res.GetProcesses()) > 0 {
-		procs := ProtoProcessesToModel(nodeID, res.GetProcesses())
-		if err := m.store.ReplaceNodeProcesses(ctx, nodeID, procs); err == nil {
-			m.hub.Publish("process.updated", map[string]any{
-				"node_id":   nodeID,
-				"processes": procs,
-			})
-		}
-	}
-
 	nextStatus := commandStatusToString(res.GetStatus())
 	parent, item, changed, err := m.store.UpdateTaskItemCAS(
 		ctx,
@@ -273,6 +263,19 @@ func (m *Manager) HandleCommandResult(ctx context.Context, nodeID string, res *s
 		res.GetMessage(),
 		res.GetOutput(),
 	)
+
+	shouldSyncProcs := len(res.GetProcesses()) > 0 ||
+		(parent != nil && strings.HasPrefix(parent.Action, "PROC_") && nextStatus == model.TaskStatusSucceeded)
+	if shouldSyncProcs {
+		procs := ProtoProcessesToModel(nodeID, res.GetProcesses())
+		if rErr := m.store.ReplaceNodeProcesses(ctx, nodeID, procs); rErr == nil {
+			m.hub.Publish("process.updated", map[string]any{
+				"node_id":   nodeID,
+				"processes": procs,
+			})
+		}
+	}
+
 	if err != nil || !changed {
 		return
 	}

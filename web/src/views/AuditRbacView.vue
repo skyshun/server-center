@@ -588,7 +588,7 @@ onUnmounted(() => {
   <div>
     <div class="page-header">
       <div>
-        <h2 class="page-title">安全审计台与 RBAC 授权</h2>
+        <h2 class="page-title">安全审计台与权限授权</h2>
         <p class="page-subtitle">
           不可篡改只追加操作审计 · 敏感凭据自动脱敏 + Unified Diff 高亮 ·
           二维权限码与节点标签作用域隔离

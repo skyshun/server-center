@@ -111,6 +111,10 @@ type ProcessDriver interface {
 	// and optionally triggers Reload.
 	WriteConfig(ctx context.Context, fileName string, content []byte, autoReload bool) error
 
+	// DeleteConfig safely removes a managed config file inside the sandboxed config directory
+	// and optionally triggers Reload (stopping & removing affected programs/services immediately).
+	DeleteConfig(ctx context.Context, fileName string, autoReload bool) error
+
 	// ResolveLogPath returns the real host log path for a process's stdout or stderr stream.
 	ResolveLogPath(ctx context.Context, name string, stream string) (string, error)
 }

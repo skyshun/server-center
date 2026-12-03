@@ -263,7 +263,49 @@ func (d *Driver) WriteConfig(ctx context.Context, fileName string, content []byt
 
 	if autoReload {
 		_, _, _, err = d.Reload(ctx)
+		if err != nil {
+			return err
+		}
+		// If the unit is already running, try-restart applies the updated unit definition immediately
+		// without unexpectedly starting a stopped/new service.
+		_, _ = d.systemctl(ctx, "try-restart", cleanName)
+	}
+	return nil
+}
+
+// DeleteConfig stops & disables the systemd service unit, safely removes its unit file inside UnitDir,
+// and triggers `systemctl daemon-reload` + `reset-failed` so changes take effect immediately.
+func (d *Driver) DeleteConfig(ctx context.Context, fileName string, autoReload bool) error {
+	cleanName, err := sanitizeUnitFileName(fileName)
+	if err != nil {
 		return err
+	}
+	targetPath := filepath.Join(d.unitDir, cleanName)
+	absDir, err := filepath.Abs(d.unitDir)
+	if err != nil {
+		return err
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(absDir, absTarget)
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return processdriver.ErrInvalidConfigPath
+	}
+
+	// Best-effort stop & disable before deleting the unit file so the running workload exits cleanly.
+	_, _ = d.systemctl(ctx, "stop", cleanName)
+	_, _ = d.systemctl(ctx, "disable", cleanName)
+
+	if err := os.Remove(targetPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove systemd unit file: %w", err)
+	}
+	if autoReload {
+		if _, _, _, err := d.Reload(ctx); err != nil {
+			return fmt.Errorf("unit deleted but daemon-reload failed: %w", err)
+		}
+		_, _ = d.systemctl(ctx, "reset-failed", cleanName)
 	}
 	return nil
 }

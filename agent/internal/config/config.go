@@ -9,6 +9,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"server-center/pkg/envfile"
 	"server-center/pkg/transport"
 )
 
@@ -111,7 +112,7 @@ func Default() Config {
 			UnitDir: "/etc/systemd/system",
 		},
 		Mock: MockConfig{
-			Enabled:       isWin,
+			Enabled:       false,
 			LogIntervalMs: 1000,
 		},
 		LogTail: LogTailConfig{
@@ -121,9 +122,10 @@ func Default() Config {
 	}
 }
 
-// Load reads agent configuration from YAML file (if path is non-empty),
-// overlays defaults, and applies environment variable overrides.
+// Load reads optional .env file, overlays agent.yaml (if path is non-empty) over defaults,
+// and applies environment variable overrides.
 func Load(path string) (Config, error) {
+	envfile.LoadDefault(path)
 	cfg := Default()
 	if strings.TrimSpace(path) != "" {
 		raw, err := os.ReadFile(path)
@@ -181,8 +183,13 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("SC_AGENT_BOOTSTRAP_TOKEN")); v != "" {
 		cfg.Center.BootstrapToken = v
+	} else if v := strings.TrimSpace(os.Getenv("SC_BOOTSTRAP_TOKEN")); v != "" {
+		cfg.Center.BootstrapToken = v
 	}
 	if v := strings.TrimSpace(os.Getenv("SC_AGENT_BOLT_PATH")); v != "" {
 		cfg.Storage.BoltPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SC_MOCK_ENABLED")); v != "" {
+		cfg.Mock.Enabled = strings.EqualFold(v, "true") || v == "1"
 	}
 }

@@ -242,6 +242,19 @@ func (d *MockDriver) WriteConfig(ctx context.Context, fileName string, content [
 	return nil
 }
 
+// DeleteConfig safely removes a managed config file inside ConfDir and reloads to stop/remove dropped programs.
+func (d *MockDriver) DeleteConfig(ctx context.Context, fileName string, autoReload bool) error {
+	if _, err := processdriver.DeleteConfigAtomic(d.confDir, fileName); err != nil {
+		return err
+	}
+	if autoReload {
+		if _, _, _, err := d.Reload(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Reload scans ConfDir for .conf/.ini files containing [program:xxx] sections and applies diffs.
 func (d *MockDriver) Reload(_ context.Context) (added, changed, removed []string, err error) {
 	parsed, err := d.parseConfDir()

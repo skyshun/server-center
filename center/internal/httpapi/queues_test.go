@@ -329,14 +329,101 @@ func TestQueueHTTPAPIEndToEndRBACAndAudit(t *testing.T) {
 		t.Fatalf("expected 202 Accepted for async purge, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 8. Verify immutable QUEUE audit logs were recorded without leaking secret999.
+	// 8. Structured connection with special-char password + SSH tunnel + /connections/test + secret preservation on update.
+	rec = doJSON(http.MethodPost, "/api/v1/queues/connections/test", adminTok, map[string]any{
+		"driver":   "redis",
+		"db_index": 0,
+		"options": map[string]any{
+			"host":     "172.16.0.50",
+			"port":     10001,
+			"password": "p@ss#word:999!",
+			"ssh": map[string]any{
+				"enabled":   true,
+				"host":      "59.63.165.50",
+				"port":      22,
+				"username":  "root",
+				"auth_type": "password",
+				"password":  "sshBastionSecret!",
+			},
+		},
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("test connection failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSON(http.MethodPost, "/api/v1/queues/connections", adminTok, map[string]any{
+		"name":     "prod-ssh-redis",
+		"driver":   "redis",
+		"db_index": 2,
+		"options": map[string]any{
+			"host":     "172.16.0.50",
+			"port":     10001,
+			"password": "p@ss#word:999!",
+			"ssh": map[string]any{
+				"enabled":   true,
+				"host":      "59.63.165.50",
+				"port":      22,
+				"username":  "root",
+				"auth_type": "password",
+				"password":  "sshBastionSecret!",
+			},
+		},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create ssh connection failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "p@ss#word:999!") || strings.Contains(rec.Body.String(), "sshBastionSecret!") {
+		t.Fatalf("response leaked Redis or SSH plaintext secret: %s", rec.Body.String())
+	}
+	var sshConnResp struct {
+		Connection model.QueueConnection `json:"connection"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &sshConnResp)
+	if sshConnResp.Connection.Options == nil || !sshConnResp.Connection.Options.SSH.Enabled || sshConnResp.Connection.Options.SSH.Password != "******" {
+		t.Fatalf("expected masked SSH options in response: %+v", sshConnResp.Connection.Options)
+	}
+
+	// Updating with masked "******" preserves stored plaintext Redis & SSH passwords.
+	rec = doJSON(http.MethodPut, fmt.Sprintf("/api/v1/queues/connections/%d", sshConnResp.Connection.ID), adminTok, map[string]any{
+		"name":     "prod-ssh-redis-renamed",
+		"driver":   "redis",
+		"db_index": 3,
+		"options": map[string]any{
+			"host":     "172.16.0.50",
+			"port":     10001,
+			"password": "******",
+			"ssh": map[string]any{
+				"enabled":   true,
+				"host":      "59.63.165.50",
+				"port":      22,
+				"username":  "root",
+				"auth_type": "password",
+				"password":  "******",
+			},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update ssh connection failed: %d %s", rec.Code, rec.Body.String())
+	}
+	storedSSH, err := st.GetQueueConnection(ctx, sshConnResp.Connection.ID)
+	if err != nil {
+		t.Fatalf("get updated ssh conn: %v", err)
+	}
+	decOpts, err := queueMgr.DecryptOptions(storedSSH.EncryptedOptionsJSON)
+	if err != nil || decOpts.Password != "p@ss#word:999!" || decOpts.SSH.Password != "sshBastionSecret!" {
+		t.Fatalf("update did not preserve stored secrets: err=%v opts=%+v", err, decOpts)
+	}
+
+	// 9. Verify immutable QUEUE audit logs were recorded without leaking any plaintext secret.
 	logs, total, err := st.ListAuditLogs(ctx, store.AuditLogFilter{Module: "QUEUE", Limit: 20})
 	if err != nil || total < 4 {
 		t.Fatalf("expected >=4 QUEUE audit logs, got total=%d err=%v", total, err)
 	}
 	for _, entry := range logs {
-		if strings.Contains(entry.AfterJSON, "secret999") || strings.Contains(entry.DiffText, "secret999") {
-			t.Fatalf("audit log leaked plaintext secret: %+v", entry)
+		for _, secret := range []string{"secret999", "p@ss#word:999!", "sshBastionSecret!"} {
+			if strings.Contains(entry.AfterJSON, secret) || strings.Contains(entry.DiffText, secret) {
+				t.Fatalf("audit log leaked plaintext secret %q: %+v", secret, entry)
+			}
 		}
 	}
 }

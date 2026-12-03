@@ -124,6 +124,10 @@ func (m *Manager) ResolveLogPath(ctx context.Context, driverName, programName, s
 	return drv.ResolveLogPath(ctx, programName, stream)
 }
 
+// DeleteConfigSentinel is passed in ProcessActionTarget.ProgramName with COMMAND_ACTION_PROC_WRITE_CONF
+// to safely remove a managed remote config file and immediately trigger driver Reload.
+const DeleteConfigSentinel = "__DELETE_CONF__"
+
 // ExecuteCommand executes a PROC_* CommandRequest and returns a CommandResult with an updated process snapshot.
 func (m *Manager) ExecuteCommand(ctx context.Context, req *scv1.CommandRequest) *scv1.CommandResult {
 	res := &scv1.CommandResult{
@@ -177,8 +181,13 @@ func (m *Manager) ExecuteCommand(ctx context.Context, req *scv1.CommandRequest) 
 		added, changed, removed, err = drv.Reload(execCtx)
 		output = fmt.Sprintf("reloaded via %s (added=%v changed=%v removed=%v)", drv.Name(), added, changed, removed)
 	case scv1.CommandAction_COMMAND_ACTION_PROC_WRITE_CONF:
-		err = drv.WriteConfig(execCtx, target.GetConfigName(), []byte(target.GetConfigContent()), true)
-		output = fmt.Sprintf("wrote config %s and reloaded via %s", target.GetConfigName(), drv.Name())
+		if target.GetProgramName() == DeleteConfigSentinel {
+			err = drv.DeleteConfig(execCtx, target.GetConfigName(), true)
+			output = fmt.Sprintf("deleted config %s and reloaded via %s", target.GetConfigName(), drv.Name())
+		} else {
+			err = drv.WriteConfig(execCtx, target.GetConfigName(), []byte(target.GetConfigContent()), true)
+			output = fmt.Sprintf("wrote config %s and reloaded via %s", target.GetConfigName(), drv.Name())
+		}
 	default:
 		res.Status = scv1.CommandStatus_COMMAND_STATUS_FAILED
 		res.ExitCode = 1

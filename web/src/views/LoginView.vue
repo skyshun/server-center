@@ -12,7 +12,7 @@ const authStore = useAuthStore();
 const message = useMessage();
 
 const form = reactive({
-  username: 'admin',
+  username: '',
   password: '',
 });
 const submitting = ref(false);
@@ -90,7 +90,7 @@ async function handleSubmit() {
         <NFormItem label="用户名">
           <NInput
             v-model:value="form.username"
-            placeholder="请输入用户名（默认 admin）"
+            placeholder="请输入用户名"
             autocomplete="username"
           />
         </NFormItem>
@@ -99,7 +99,7 @@ async function handleSubmit() {
             v-model:value="form.password"
             type="password"
             show-password-on="click"
-            placeholder="请输入密码（默认 admin123）"
+            placeholder="请输入密码"
             autocomplete="current-password"
             @keyup.enter="handleSubmit"
           />
@@ -120,8 +120,6 @@ async function handleSubmit() {
           {{ oidcConfig.display_name || '企业 SSO (OIDC)' }} 登录
         </NButton>
       </template>
-
-      <div class="login-hint">本地默认初始化管理员：<code>admin</code> / <code>admin123</code></div>
     </NCard>
   </div>
 </template>

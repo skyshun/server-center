@@ -276,6 +276,25 @@ export async function apiListProcessConfigs() {
   return data.items;
 }
 
+export async function apiRedeployProcessConfig(id: number, nodeIds?: string[]) {
+  const { data } = await http.post<{ config: ProcessConfigItem; task: AsyncTask }>(
+    `/processes/configs/${id}/deploy`,
+    { node_ids: nodeIds }
+  );
+  return data;
+}
+
+export async function apiDeleteProcessConfig(
+  id: number,
+  payload?: { apply_remote?: boolean; node_ids?: string[] }
+) {
+  const { data } = await http.delete<{ deleted: boolean; task?: AsyncTask }>(
+    `/processes/configs/${id}`,
+    { data: payload }
+  );
+  return data;
+}
+
 export async function apiListTasks(limit = 50) {
   const { data } = await http.get<{ items: AsyncTask[] }>('/tasks', { params: { limit } });
   return data.items;
@@ -796,11 +815,32 @@ export interface QueuePipeline {
   updated_at: string;
 }
 
+export interface QueueSSHConfig {
+  enabled: boolean;
+  host?: string;
+  port?: number;
+  username?: string;
+  auth_type?: 'password' | 'private_key';
+  password?: string;
+  private_key?: string;
+  passphrase?: string;
+}
+
+export interface QueueConnectionOptions {
+  host?: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  tls_insecure_skip_verify?: boolean;
+  ssh: QueueSSHConfig;
+}
+
 export interface QueueConnection {
   id: number;
   name: string;
   driver: string;
   masked_dsn?: string;
+  options?: QueueConnectionOptions;
   db_index: number;
   tls_enabled: boolean;
   key_prefix: string;
@@ -889,32 +929,33 @@ export async function apiListQueueConnections() {
   return data.items;
 }
 
-export async function apiCreateQueueConnection(payload: {
-  name: string;
-  driver: string;
-  dsn: string;
+export interface QueueConnectionSavePayload {
+  id?: number;
+  name?: string;
+  driver?: string;
+  dsn?: string;
   db_index?: number;
   tls_enabled?: boolean;
   key_prefix?: string;
   default_decoders?: string[];
-}) {
+  status?: string;
+  options?: QueueConnectionOptions;
+}
+
+export async function apiTestQueueConnection(payload: QueueConnectionSavePayload) {
+  const { data } = await http.post<{ ok: boolean; error?: string }>(
+    '/queues/connections/test',
+    payload
+  );
+  return data;
+}
+
+export async function apiCreateQueueConnection(payload: QueueConnectionSavePayload) {
   const { data } = await http.post<{ connection: QueueConnection }>('/queues/connections', payload);
   return data.connection;
 }
 
-export async function apiUpdateQueueConnection(
-  id: number,
-  payload: {
-    name?: string;
-    driver?: string;
-    dsn?: string;
-    db_index?: number;
-    tls_enabled?: boolean;
-    key_prefix?: string;
-    default_decoders?: string[];
-    status?: string;
-  }
-) {
+export async function apiUpdateQueueConnection(id: number, payload: QueueConnectionSavePayload) {
   const { data } = await http.put<{ connection: QueueConnection }>(
     `/queues/connections/${id}`,
     payload

@@ -13,6 +13,24 @@ const (
 	LayoutRedisStream  = "redis_stream"
 )
 
+// Supported SSH tunnel authentication modes.
+const (
+	SSHAuthPassword   = "password"
+	SSHAuthPrivateKey = "private_key"
+)
+
+// SSHConfig defines optional SSH bastion tunnel parameters for reaching private-network brokers.
+type SSHConfig struct {
+	Enabled    bool   `json:"enabled"`
+	Host       string `json:"host,omitempty"`
+	Port       int    `json:"port,omitempty"`        // Defaults to 22
+	Username   string `json:"username,omitempty"`    // e.g. "root" / "ubuntu"
+	AuthType   string `json:"auth_type,omitempty"`   // "password" | "private_key"
+	Password   string `json:"password,omitempty"`    // Encrypted at rest, masked in API
+	PrivateKey string `json:"private_key,omitempty"` // PEM private key, encrypted at rest, masked in API
+	Passphrase string `json:"passphrase,omitempty"`  // Optional PEM key passphrase, encrypted at rest, masked in API
+}
+
 // QueueStats summarizes real-time depth and throughput metrics for a single logical queue.
 type QueueStats struct {
 	QueueName       string  `json:"queue_name"`

@@ -87,6 +87,22 @@ func ValidateConfigPath(confDir, fileName string) (string, error) {
 	return targetPath, nil
 }
 
+// DeleteConfigAtomic validates that fileName stays strictly inside confDir (no traversal or symlink escape)
+// and deletes it if present. Returns existed=false, err=nil if the file was already absent (idempotent).
+func DeleteConfigAtomic(confDir, fileName string) (bool, error) {
+	targetPath, err := ValidateConfigPath(confDir, fileName)
+	if err != nil {
+		return false, err
+	}
+	if err := os.Remove(targetPath); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("remove config file: %w", err)
+	}
+	return true, nil
+}
+
 // WriteConfigAtomic validates the target path inside confDir and atomically writes content
 // via temp-file + fsync + rename.
 func WriteConfigAtomic(confDir, fileName string, content []byte) (string, error) {

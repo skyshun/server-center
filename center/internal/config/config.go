@@ -10,6 +10,7 @@ import (
 
 	"server-center/center/internal/auth"
 	"server-center/pkg/crypto"
+	"server-center/pkg/envfile"
 	"server-center/pkg/transport"
 )
 
@@ -74,7 +75,7 @@ func Default() Config {
 			TokenTTLHours:         24,
 			DefaultAdminUser:      "admin",
 			DefaultAdminPassword:  "admin123",
-			DefaultBootstrapToken: "bt_dev_default_token",
+			DefaultBootstrapToken: "",
 		},
 		Heartbeat: HeartbeatConfig{
 			IntervalSec:         10,
@@ -85,8 +86,9 @@ func Default() Config {
 	}
 }
 
-// Load reads center.yaml (if path != "") over defaults and applies environment overrides.
+// Load reads optional .env file, overlays center.yaml (if path != "") over defaults, and applies environment overrides.
 func Load(path string) (Config, error) {
+	envfile.LoadDefault(path)
 	cfg := Default()
 	if strings.TrimSpace(path) != "" {
 		raw, err := os.ReadFile(path)

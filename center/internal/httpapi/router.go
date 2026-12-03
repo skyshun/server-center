@@ -103,6 +103,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 			protected.POST("/processes/action", h.requirePerm(rbac.PermProcessOperate), h.dispatchProcessAction)
 			protected.POST("/processes/config", h.requirePerm(rbac.PermProcessConfig), h.dispatchProcessConfig)
 			protected.GET("/processes/configs", h.requirePerm(rbac.PermProcessRead), h.listProcessConfigs)
+			protected.POST("/processes/configs/:id/deploy", h.requirePerm(rbac.PermProcessConfig), h.redeployProcessConfig)
+			protected.DELETE("/processes/configs/:id", h.requirePerm(rbac.PermProcessConfig), h.deleteProcessConfig)
 
 			protected.GET("/tasks", h.requirePerm(rbac.PermNodeRead), h.listTasks)
 			protected.GET("/tasks/:id", h.requirePerm(rbac.PermNodeRead), h.getTask)
@@ -151,6 +153,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 			protected.GET("/queues/decoders", h.requirePerm(rbac.PermQueueRead), h.listQueueDecoders)
 			protected.POST("/queues/decode-preview", h.requirePerm(rbac.PermQueueRead), h.previewQueueDecode)
 			protected.GET("/queues/connections", h.requirePerm(rbac.PermQueueRead), h.listQueueConnections)
+			protected.POST("/queues/connections/test", h.requirePerm(rbac.PermQueueOperate), h.testQueueConnection)
 			protected.POST("/queues/connections", h.requirePerm(rbac.PermQueueOperate), h.createQueueConnection)
 			protected.PUT("/queues/connections/:id", h.requirePerm(rbac.PermQueueOperate), h.updateQueueConnection)
 			protected.DELETE("/queues/connections/:id", h.requirePerm(rbac.PermQueueOperate), h.deleteQueueConnection)
@@ -670,6 +673,183 @@ func (h *handler) listProcessConfigs(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": list})
+}
+
+type redeployProcessConfigRequest struct {
+	NodeIDs []string `json:"node_ids"`
+}
+
+func (h *handler) redeployProcessConfig(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid config id"})
+		return
+	}
+	procCfg, err := h.deps.Store.GetProcessConfigByID(c.Request.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "process config not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	var req redeployProcessConfigRequest
+	_ = c.ShouldBindJSON(&req)
+	nodeIDs := req.NodeIDs
+	if len(nodeIDs) == 0 {
+		nodeIDs = parseConfigNodeIDs(procCfg.TargetSelectorJSON)
+	}
+	if len(nodeIDs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "at least one target node_id is required"})
+		return
+	}
+
+	if !h.authorizeNodes(c, rbac.PermProcessConfig, "PROCESS", "PROCESS_CONFIG_DEPLOY", fmt.Sprintf("%s/%s v%d (%d nodes)", procCfg.Driver, procCfg.FileName, procCfg.Version, len(nodeIDs)), nodeIDs) {
+		return
+	}
+	claims := currentUser(c)
+
+	targets := make([]session.DispatchTarget, 0, len(nodeIDs))
+	for _, nid := range nodeIDs {
+		targets = append(targets, session.DispatchTarget{
+			NodeID:     nid,
+			TargetName: procCfg.FileName,
+			Request: &scv1.CommandRequest{
+				Action: scv1.CommandAction_COMMAND_ACTION_PROC_WRITE_CONF,
+				Target: &scv1.CommandRequest_ProcTarget{
+					ProcTarget: &scv1.ProcessActionTarget{
+						Driver:        procCfg.Driver,
+						ConfigName:    procCfg.FileName,
+						ConfigContent: procCfg.Content,
+					},
+				},
+			},
+		})
+	}
+
+	audit.SetSnapshot(c, audit.Snapshot{
+		Module:        "PROCESS",
+		Action:        "PROCESS_CONFIG_DEPLOY",
+		TargetSummary: fmt.Sprintf("%s/%s v%d -> %d nodes", procCfg.Driver, procCfg.FileName, procCfg.Version, len(nodeIDs)),
+		After:         procCfg,
+	})
+	title := fmt.Sprintf("PROC_WRITE_CONF %s v%d (%d nodes)", procCfg.FileName, procCfg.Version, len(nodeIDs))
+	task, err := h.deps.Sessions.DispatchAsyncTask(c.Request.Context(), "PROC_WRITE_CONF", title, claims.Username, targets)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{"config": procCfg, "task": task})
+}
+
+type deleteProcessConfigRequest struct {
+	ApplyRemote *bool    `json:"apply_remote"`
+	NodeIDs     []string `json:"node_ids"`
+}
+
+func (h *handler) deleteProcessConfig(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid config id"})
+		return
+	}
+	procCfg, err := h.deps.Store.GetProcessConfigByID(c.Request.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "process config not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	var req deleteProcessConfigRequest
+	_ = c.ShouldBindJSON(&req)
+
+	applyRemote := true
+	if req.ApplyRemote != nil {
+		applyRemote = *req.ApplyRemote
+	} else if q := strings.TrimSpace(c.Query("apply_remote")); q != "" {
+		applyRemote = strings.EqualFold(q, "true") || q == "1"
+	}
+
+	nodeIDs := req.NodeIDs
+	if len(nodeIDs) == 0 {
+		nodeIDs = parseConfigNodeIDs(procCfg.TargetSelectorJSON)
+	}
+	if applyRemote && len(nodeIDs) > 0 {
+		if !h.authorizeNodes(c, rbac.PermProcessConfig, "PROCESS", "PROCESS_CONFIG_DELETE", fmt.Sprintf("%s/%s (%d nodes)", procCfg.Driver, procCfg.FileName, len(nodeIDs)), nodeIDs) {
+			return
+		}
+	}
+
+	if err := h.deps.Store.DeleteProcessConfig(c.Request.Context(), id); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	audit.SetSnapshot(c, audit.Snapshot{
+		Module:        "PROCESS",
+		Action:        "PROCESS_CONFIG_DELETE",
+		TargetSummary: fmt.Sprintf("%s/%s (apply_remote=%v, nodes=%d)", procCfg.Driver, procCfg.FileName, applyRemote, len(nodeIDs)),
+		Before:        procCfg,
+		RawBeforeText: procCfg.Content,
+		RawAfterText:  "",
+		HasRawDiff:    true,
+	})
+
+	var task *model.AsyncTask
+	if applyRemote && len(nodeIDs) > 0 {
+		claims := currentUser(c)
+		targets := make([]session.DispatchTarget, 0, len(nodeIDs))
+		for _, nid := range nodeIDs {
+			targets = append(targets, session.DispatchTarget{
+				NodeID:     nid,
+				TargetName: procCfg.FileName,
+				Request: &scv1.CommandRequest{
+					Action: scv1.CommandAction_COMMAND_ACTION_PROC_WRITE_CONF,
+					Target: &scv1.CommandRequest_ProcTarget{
+						ProcTarget: &scv1.ProcessActionTarget{
+							Driver:      procCfg.Driver,
+							ProgramName: "__DELETE_CONF__",
+							ConfigName:  procCfg.FileName,
+						},
+					},
+				},
+			})
+		}
+		title := fmt.Sprintf("PROC_DELETE_CONF %s (%d nodes)", procCfg.FileName, len(nodeIDs))
+		task, err = h.deps.Sessions.DispatchAsyncTask(c.Request.Context(), "PROC_DELETE_CONF", title, claims.Username, targets)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{"deleted": true, "task": task})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"deleted": true})
+}
+
+func parseConfigNodeIDs(selectorJSON string) []string {
+	if strings.TrimSpace(selectorJSON) == "" {
+		return nil
+	}
+	var obj struct {
+		NodeIDs []string `json:"node_ids"`
+	}
+	if err := json.Unmarshal([]byte(selectorJSON), &obj); err != nil {
+		return nil
+	}
+	var out []string
+	for _, id := range obj.NodeIDs {
+		if s := strings.TrimSpace(id); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (h *handler) listTasks(c *gin.Context) {

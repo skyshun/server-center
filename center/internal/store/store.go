@@ -170,12 +170,14 @@ func (s *Store) SeedDefaults(ctx context.Context, adminUser, adminPass, bootstra
 		}
 	}
 
+	// Only provision the initial super_admin when the users table is completely empty (first boot),
+	// so renaming or removing the default admin in production never causes it to resurrect on restart.
 	if strings.TrimSpace(adminUser) != "" && strings.TrimSpace(adminPass) != "" {
-		var count int64
-		if err := s.db.WithContext(ctx).Model(&model.User{}).Where("username = ?", adminUser).Count(&count).Error; err != nil {
+		var totalUsers int64
+		if err := s.db.WithContext(ctx).Model(&model.User{}).Count(&totalUsers).Error; err != nil {
 			return err
 		}
-		if count == 0 {
+		if totalUsers == 0 {
 			hash, err := auth.HashPassword(adminPass)
 			if err != nil {
 				return err
@@ -576,6 +578,29 @@ func (s *Store) ListProcessConfigs(ctx context.Context) ([]model.ProcessConfig, 
 	var list []model.ProcessConfig
 	err := s.db.WithContext(ctx).Order("updated_at DESC").Find(&list).Error
 	return list, err
+}
+
+func (s *Store) GetProcessConfigByID(ctx context.Context, id uint64) (*model.ProcessConfig, error) {
+	var cfg model.ProcessConfig
+	err := s.db.WithContext(ctx).Where("id = ?", id).First(&cfg).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (s *Store) DeleteProcessConfig(ctx context.Context, id uint64) error {
+	res := s.db.WithContext(ctx).Where("id = ?", id).Delete(&model.ProcessConfig{})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // --- Async Tasks (with strict CAS state convergence) ---
@@ -1682,16 +1707,17 @@ func (s *Store) UpdateQueueConnection(ctx context.Context, conn *model.QueueConn
 	res := s.db.WithContext(ctx).Model(&model.QueueConnection{}).
 		Where("id = ?", conn.ID).
 		Updates(map[string]any{
-			"name":                  conn.Name,
-			"driver":                conn.Driver,
-			"encrypted_dsn":         conn.EncryptedDSN,
-			"db_index":              conn.DBIndex,
-			"tls_enabled":           conn.TLSEnabled,
-			"key_prefix":            conn.KeyPrefix,
-			"default_decoders_json": conn.DefaultDecodersJSON,
-			"status":                conn.Status,
-			"last_error":            conn.LastError,
-			"updated_at":            time.Now(),
+			"name":                   conn.Name,
+			"driver":                 conn.Driver,
+			"encrypted_dsn":          conn.EncryptedDSN,
+			"encrypted_options_json": conn.EncryptedOptionsJSON,
+			"db_index":               conn.DBIndex,
+			"tls_enabled":            conn.TLSEnabled,
+			"key_prefix":             conn.KeyPrefix,
+			"default_decoders_json":  conn.DefaultDecodersJSON,
+			"status":                 conn.Status,
+			"last_error":             conn.LastError,
+			"updated_at":             time.Now(),
 		})
 	if res.Error != nil {
 		return res.Error

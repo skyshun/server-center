@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"server-center/pkg/alert"
+	"server-center/pkg/queuedriver"
 )
 
 // Standard node status constants.
@@ -555,24 +556,37 @@ const (
 	QueueConnStatusDisabled = "DISABLED"
 )
 
+// QueueConnectionOptions holds structured connection fields, TLS options, and optional SSH bastion tunnel settings.
+// Persisted encrypted via AES-256-GCM in QueueConnection.EncryptedOptionsJSON; secrets are masked as "******" in API responses.
+type QueueConnectionOptions struct {
+	Host                  string                `json:"host,omitempty"`
+	Port                  int                   `json:"port,omitempty"`
+	Username              string                `json:"username,omitempty"`
+	Password              string                `json:"password,omitempty"`
+	TLSInsecureSkipVerify bool                  `json:"tls_insecure_skip_verify,omitempty"`
+	SSH                   queuedriver.SSHConfig `json:"ssh"`
+}
+
 // QueueConnection stores an encrypted broker connection managed centrally by Center (table: queue_connections).
 type QueueConnection struct {
-	ID                  uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
-	Name                string    `gorm:"type:varchar(128);uniqueIndex;not null" json:"name"`
-	Driver              string    `gorm:"type:varchar(32);not null;index" json:"driver"`    // redis / rabbitmq / kafka
-	EncryptedDSN        string    `gorm:"column:encrypted_dsn;type:text;not null" json:"-"` // AES-256-GCM encrypted DSN
-	DBIndex             int       `gorm:"column:db_index;default:0" json:"db_index"`
-	TLSEnabled          bool      `gorm:"column:tls_enabled;default:false" json:"tls_enabled"`
-	KeyPrefix           string    `gorm:"type:varchar(128);default:''" json:"key_prefix"`
-	DefaultDecodersJSON string    `gorm:"type:text;not null" json:"-"`
-	Status              string    `gorm:"type:varchar(24);not null;default:'ACTIVE';index" json:"status"`
-	LastError           string    `gorm:"type:varchar(512);default:''" json:"last_error,omitempty"`
-	CreatedAt           time.Time `json:"created_at"`
-	UpdatedAt           time.Time `json:"updated_at"`
+	ID                   uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	Name                 string    `gorm:"type:varchar(128);uniqueIndex;not null" json:"name"`
+	Driver               string    `gorm:"type:varchar(32);not null;index" json:"driver"`               // redis / rabbitmq / kafka
+	EncryptedDSN         string    `gorm:"column:encrypted_dsn;type:text;not null" json:"-"`            // AES-256-GCM encrypted DSN
+	EncryptedOptionsJSON string    `gorm:"column:encrypted_options_json;type:text;default:''" json:"-"` // AES-256-GCM encrypted structured options + SSH tunnel
+	DBIndex              int       `gorm:"column:db_index;default:0" json:"db_index"`
+	TLSEnabled           bool      `gorm:"column:tls_enabled;default:false" json:"tls_enabled"`
+	KeyPrefix            string    `gorm:"type:varchar(128);default:''" json:"key_prefix"`
+	DefaultDecodersJSON  string    `gorm:"type:text;not null" json:"-"`
+	Status               string    `gorm:"type:varchar(24);not null;default:'ACTIVE';index" json:"status"`
+	LastError            string    `gorm:"type:varchar(512);default:''" json:"last_error,omitempty"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
 
-	MaskedDSN       string          `gorm:"-" json:"masked_dsn,omitempty"`
-	DefaultDecoders []string        `gorm:"-" json:"default_decoders"`
-	Pipelines       []QueuePipeline `gorm:"-" json:"pipelines,omitempty"`
+	MaskedDSN       string                  `gorm:"-" json:"masked_dsn,omitempty"`
+	Options         *QueueConnectionOptions `gorm:"-" json:"options,omitempty"`
+	DefaultDecoders []string                `gorm:"-" json:"default_decoders"`
+	Pipelines       []QueuePipeline         `gorm:"-" json:"pipelines,omitempty"`
 }
 
 // Hydrate decodes DefaultDecodersJSON into DefaultDecoders.

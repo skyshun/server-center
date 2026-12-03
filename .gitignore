@@ -29,6 +29,8 @@ Thumbs.db
 *.swp
 
 # Local secrets & configs
+.env
+!.env.example
 *.local.yaml
 *.key
 *.pem

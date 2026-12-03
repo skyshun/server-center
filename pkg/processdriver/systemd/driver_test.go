@@ -152,6 +152,17 @@ func TestSystemdDriverListControlReloadWriteConfigAndLogs(t *testing.T) {
 		t.Fatalf("unexpected reload diff: added=%v changed=%v removed=%v", added, changed, removed)
 	}
 
+	// 3b. DeleteConfig stops/disables unit, deletes unit file, and runs daemon-reload.
+	if err := drv.DeleteConfig(ctx, "app-billing", true); err != nil {
+		t.Fatalf("DeleteConfig failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, "app-billing.service")); !os.IsNotExist(err) {
+		t.Fatalf("expected app-billing.service removed from disk")
+	}
+	if err := drv.DeleteConfig(ctx, "../escape.service", true); !errors.Is(err, processdriver.ErrInvalidConfigPath) {
+		t.Fatalf("expected ErrInvalidConfigPath for delete traversal, got %v", err)
+	}
+
 	// 4. ResolveLogPath for file-backed unit vs journal-only unit.
 	outPath, err := drv.ResolveLogPath(ctx, "app-api", "stdout")
 	if err != nil || outPath != "/var/log/app-api.out.log" {
