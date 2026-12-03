@@ -27,26 +27,260 @@
 
 ```text
 server-center/
-├── proto/                  # Protobuf v1 契约与生成代码
-├── pkg/
-│   ├── crypto/             # AES-256-GCM / SHA-256 / 令牌工具
-│   ├── transport/          # TLS/mTLS 与 WebSocket gRPC 隧道适配器
-│   ├── procgroup/          # Linux -pgid / Windows JobObject 进程树强杀
-│   ├── processdriver/      # ProcessDriver 接口 + supervisor / systemd / mock
-│   ├── logtail/            # 三级背压实时日志追踪器
-│   ├── decoder/            # PayloadDecoder 链 (base64/gzip/zlib/json/php_serialize)
-│   ├── queuedriver/        # QueueDriver 接口 + 纯 Go Redis RESP2/Lua 驱动
-│   └── alert/              # 五类模板化告警渠道
-├── center/                 # 控制中心 (Gin REST + SSE + gRPC + go:embed SPA)
-├── agent/                  # 节点探针 (bbolt + gopsutil + cronrunner + upgrader)
-├── web/                    # Vue 3 + TypeScript + Pinia + Naive UI + xterm.js
-├── deploy/
-│   ├── config/             # center.example.yaml / agent.example.yaml
-│   ├── systemd/            # server-center.service / server-agent.service
-│   ├── nginx/              # server-center.conf (SSE + WSS + gRPC)
-│   └── scripts/            # install-center.sh / install-agent.sh
-├── build.ps1               # Windows 11 一键交叉编译脚本
-└── Makefile                # Linux / macOS 构建脚本
+├── go.mod                                            # 根 Go Module（module server-center, go 1.24.0）
+├── go.sum                                            # Go 依赖完整性校验锁文件
+├── package.json                                      # 根 Monorepo 工程脚本（lint / format / typecheck / release）
+├── pnpm-workspace.yaml                               # pnpm Workspace 定义（管理根工具链与 web/ 子工程）
+├── pnpm-lock.yaml                                    # 前端与工程工具链依赖锁文件
+├── Makefile                                          # Linux/macOS 构建、测试、前端打包与 CGO_ENABLED=0 交叉编译入口
+├── build.ps1                                         # Windows 11 全栈构建、单测校验与 Windows/Linux 交叉编译脚本
+├── README.md                                         # 项目全景能力、完整目录架构、本地联调与生产部署指引
+├── .env.example                                      # 本地开发与部署环境变量示例模板
+├── .editorconfig                                     # 跨 IDE 缩进、换行符与字符集统一规范
+├── .gitattributes                                    # Git 行尾（LF/CRLF）与二进制文件属性规则
+├── .gitignore                                        # Git 忽略规则（dist/、data/、node_modules/ 等）
+├── .golangci.yml                                     # Go 静态分析与代码规范配置（golangci-lint）
+├── .prettierrc.json                                  # Prettier 统一格式化规则
+├── .prettierignore                                   # Prettier 忽略列表
+├── .versionrc.json                                   # commit-and-tag-version 自动语义化版本与 Changelog 配置
+├── commitlint.config.mjs                             # Conventional Commits 提交信息规范校验
+├── lint-staged.config.mjs                            # Git 暂存区增量 Lint 与格式化规则
+│
+├── .github/                                          # [CI/CD 自动化流水线]
+│   └── workflows/
+│       ├── ci.yml                                    # PR/Push 自动执行 Web Lint/Typecheck/Build 与 Go Lint/Test
+│       └── release.yml                               # Tag (v*.*.*) 触发多平台静态二进制构建与 GitHub Release 发布
+│
+├── .husky/                                           # [本地 Git Hooks 门禁]
+│   ├── commit-msg                                    # 提交前校验 Conventional Commits 规范
+│   ├── pre-commit                                    # 提交前触发 lint-staged 增量检查与格式化
+│   └── pre-push                                      # 推送前执行静态检查与关键校验
+│
+├── scripts/                                          # [工程辅助脚本]
+│   └── lint-go.mjs                                   # 跨平台自动定位 GOPATH/bin 下 golangci-lint 的封装执行器
+│
+├── proto/                                            # [协议层] 端到端强类型通信契约（单一真相源）
+│   ├── buf.yaml                                      # Buf 模块定义与 Protobuf Lint 规则
+│   ├── buf.gen.yaml                                  # Buf Go / gRPC 桩代码生成配置
+│   ├── servercenter/
+│   │   └── v1/
+│   │       ├── common.proto                          # 通用枚举、主机画像、系统指标、进程/Cron/日志/升级公共模型
+│   │       ├── control.proto                         # NodeControlService（RegisterNode + 双向 ControlStream：心跳/指令/Cron快照/自升级）
+│   │       └── telemetry.proto                       # NodeTelemetryService（ReportMetrics / PushLogStream / SyncOfflineCronRuns）
+│   └── gen/
+│       └── go/
+│           └── servercenter/v1/                      # 预生成的 Go Protobuf & gRPC 桩代码（免本地安装 protoc）
+│               ├── common.pb.go
+│               ├── control.pb.go
+│               ├── control_grpc.pb.go
+│               ├── telemetry.pb.go
+│               └── telemetry_grpc.pb.go
+│
+├── pkg/                                              # [公共抽象与驱动层] 纯 Go 无业务状态驱动库（CGO_ENABLED=0 兼容）
+│   ├── version/
+│   │   └── version.go                                # 编译期 ldflags 注入 Version / GitCommit / BuildTime 信息
+│   ├── envfile/
+│   │   ├── envfile.go                                # 轻量 .env 解析器（仅补齐未设置的环境变量，缺失静默忽略）
+│   │   └── envfile_test.go
+│   ├── crypto/
+│   │   ├── crypto.go                                 # AES-256-GCM 敏感凭据加解密、SHA-256 流式校验、HMAC 签名与令牌生成
+│   │   └── crypto_test.go
+│   ├── transport/
+│   │   ├── tls.go                                    # Center/Agent TLS 与 mTLS 双向证书配置构建器
+│   │   ├── wsconn.go                                 # gRPC over WebSocket (/grpc-ws) 二进制帧降级 net.Conn 适配器
+│   │   └── transport_test.go
+│   ├── procgroup/                                    # 跨平台进程组创建与整棵子进程树强杀
+│   │   ├── procgroup.go                              # 统一命令执行与超时/取消控制 Runner 接口
+│   │   ├── procgroup_unix.go                         # //go:build !windows -> Setpgid: true + Kill(-pgid, SIGKILL)
+│   │   ├── procgroup_windows.go                      # //go:build windows  -> Windows JobObject / 进程树强杀适配
+│   │   └── procgroup_test.go
+│   ├── processdriver/                                # 常驻进程管控统一抽象与多引擎驱动
+│   │   ├── driver.go                                 # ProcessDriver 接口、标准进程状态机 DTO 与错误定义
+│   │   ├── config.go                                 # 防目录穿越/符号链接逃逸校验（.conf/.ini）与原子配置落盘
+│   │   ├── config_test.go
+│   │   ├── supervisor/                               # Supervisor 零端口驱动
+│   │   │   ├── driver.go                             # SupervisorDriver 实现（启停重启、分组操作、配置下发与 reload）
+│   │   │   ├── xmlrpc.go                             # 纯 Go Unix Domain Socket XML-RPC 客户端
+│   │   │   ├── supervisor_test.go
+│   │   │   └── xmlrpc_test.go
+│   │   ├── systemd/                                  # Linux systemd 驱动
+│   │   │   ├── driver.go                             # SystemdDriver 实现（状态归一化、通配组管控、unit 原子下发与 daemon-reload）
+│   │   │   └── driver_test.go
+│   │   └── mock/                                     # 本地开发与自动化测试沙箱驱动
+│   │       ├── driver.go                             # MockDriver（Windows 免依赖联调与模拟进程日志输出）
+│   │       └── mock_test.go
+│   ├── logtail/                                      # 实时日志追踪器与三级背压批处理管道
+│   │   ├── config.go                                 # 背压阈值与生命周期常量（16KB 单行 / 100ms|32KB 封包 / 128 批缓冲 / 30m 空闲回收）
+│   │   ├── ring.go                                   # 有界非阻塞 FIFO 环形缓冲（满时淘汰最旧批次并精确累计 dropped_lines）
+│   │   ├── tailer.go                                 # LogTailer 核心循环（历史尾部读取、截断/轮转检测、批聚合推送）
+│   │   ├── open_unix.go                              # //go:build !windows -> 基于 dev/inode 检测 logrotate 轮转与 copytruncate
+│   │   ├── open_windows.go                           # //go:build windows  -> Windows 文件共享打开、偏移与截断轮询适配
+│   │   └── tailer_test.go
+│   ├── queuedriver/                                  # 消息队列中心化监控、预览与死信操作抽象
+│   │   ├── driver.go                                 # QueueDriver 接口、队列类型/统计/消息 DTO 与 SSH 隧道配置模型
+│   │   └── redis/                                    # 纯 Go Redis 队列驱动（支持 List / Stream / ZSet / Laravel / BullMQ）
+│   │       ├── driver.go                             # 水位扫描、60s 滑动窗口消费速率、无损 Peek、Lua 原子 DLQ 重推/删除与 Purge
+│   │       ├── pool.go                               # 中心化 Redis 连接池（TLS + ACL AUTH + SELECT + 复用健康检查）
+│   │       ├── resp.go                               # 零第三方依赖纯 Go RESP2 协议编解码器
+│   │       ├── ssh.go                                # 懒连接自重连 SSH 跳板机隧道（通过堡垒机安全穿透私网 Redis）
+│   │       ├── redis_test.go
+│   │       └── ssh_test.go
+│   ├── decoder/                                      # 异构队列消息体可插拔链式解码管道
+│   │   ├── pipeline.go                               # PayloadDecoder 接口、编解码注册表与链式执行管道
+│   │   ├── base64_codec.go                           # Base64 编解码器
+│   │   ├── gzip_codec.go                             # Gzip / Zlib 解压器（内置 2 MiB 解压上限防炸弹保护）
+│   │   ├── json_codec.go                             # JSON 美化校验与业务主键提取器
+│   │   ├── php_serialize.go                          # 纯 Go 零 RCE 安全 PHP serialize() 解析器（自动解包 Laravel CallQueuedHandler）
+│   │   └── decoder_test.go
+│   └── alert/                                        # 多渠道模板化告警分发引擎
+│       ├── channel.go                                # AlertChannel 统一接口与五类渠道实现（飞书/企微/钉钉加签/通用 Webhook/SMTP TLS）
+│       └── channel_test.go
+│
+├── center/                                           # [控制中心] 系统大脑与唯一状态真相源
+│   ├── cmd/
+│   │   └── center/
+│   │       └── main.go                               # Center 启动入口（装配 Store/Auth/Session/Scheduler/Queue/Alert/Release/gRPC/HTTP 与优雅退出）
+│   ├── ui/                                           # 前端单二进制内嵌桥接层
+│   │   ├── embed.go                                  # //go:embed all:dist 静态资源服务与 Vue Router SPA History Fallback
+│   │   ├── embed_test.go
+│   │   └── dist/                                     # Vite 构建输出目录（含 .gitkeep / index.html / assets/）
+│   └── internal/
+│       ├── config/
+│       │   └── config.go                             # YAML + 环境变量（含 .env）多源配置加载、默认值与合法性校验
+│       ├── model/
+│       │   └── models.go                             # GORM v2 领域实体（Node/Token/Process/AsyncTask/User/Role/Audit/Cron/Alert/Queue/Release）
+│       ├── store/
+│       │   ├── store.go                              # SQLite (纯 Go glebarez/sqlite) / MySQL / PostgreSQL 初始化、AutoMigrate 与全量仓储方法
+│       │   └── store_test.go
+│       ├── auth/
+│       │   ├── jwt.go                                # 本地账号密码校验、JWT 签发/解析与 Bootstrap Token 鉴权
+│       │   ├── oidc.go                               # 标准 OIDC Discovery + OAuth2 Authorization Code + PKCE (S256) 与群组角色映射
+│       │   └── oidc_test.go
+│       ├── rbac/
+│       │   ├── rbac.go                               # 二维权限矩阵（功能权限码 + 节点 Label Selector 作用域过滤与通配校验）
+│       │   └── rbac_test.go
+│       ├── audit/
+│       │   ├── audit.go                              # 只追加不可篡改审计日志服务、LCS Unified Diff 计算与敏感字段脱敏
+│       │   └── audit_test.go
+│       ├── session/
+│       │   └── manager.go                            # 在线 Agent 会话注册表、心跳超时巡检、同步/异步指令派发与 AsyncTask 状态跟踪
+│       ├── scheduler/
+│       │   ├── scheduler.go                          # 分布式 Cron 编排器（版本推进、SPECIFIED/BROADCAST/RANDOM 选点、下发与补跑/强杀）
+│       │   └── scheduler_test.go
+│       ├── logbroker/
+│       │   ├── broker.go                             # 多端实时日志订阅引用计数、会话复用与按需向 Agent 启停 LogTailer
+│       │   └── broker_test.go
+│       ├── eventhub/
+│       │   └── hub.go                                # 全局 SSE 多路复用推送中心（节点状态/实时指标/异步任务进度/日志帧/告警事件）
+│       ├── queue/
+│       │   ├── manager.go                            # 队列连接池生命周期托管、凭据加密存储、解码链预览与异步清空/死信重推编排
+│       │   └── manager_test.go
+│       ├── alertengine/
+│       │   ├── engine.go                             # 定时规则巡检（离线/负载/FATAL/Cron/积压）、指纹冷却收敛、静默窗判定与重试分发
+│       │   └── engine_test.go
+│       ├── release/
+│       │   ├── manager.go                            # Agent 多架构二进制仓库（≤64MB 流式存储 + SHA-256 + 限时 HMAC 下载）与灰度升级编排
+│       │   └── manager_test.go
+│       ├── grpcserver/
+│       │   └── server.go                             # NodeControlService & NodeTelemetryService gRPC 服务端实现（含凭证校验与流生命周期）
+│       └── httpapi/                                  # Gin HTTP API 网关、鉴权/审计中间件与模块化控制器
+│           ├── router.go                             # 路由总装（/healthz、/grpc-ws、/api/v1/*、节点/进程/任务/日志/SSE 控制器与 SPA 托管）
+│           ├── oidc.go                               # OIDC 公开配置、登录跳转与回调换签 JWT 控制器
+│           ├── cron.go                               # Cron 作业 CRUD、启停、手动补跑、运行历史查询与远程强杀控制器
+│           ├── queues.go                             # 队列连接/解码管道 CRUD、连通测试、水位统计、消息预览、DLQ 重推/删除与 Purge 控制器
+│           ├── alerts.go                             # 告警渠道、告警规则、静默窗与告警事件流水/解决控制器
+│           ├── releases.go                           # Agent 版本上传、列表/删除、HMAC 签名包下载与按节点/标签灰度发布控制器
+│           ├── rbac_audit.go                         # RBAC 权限拦截中间件、节点作用域校验、角色/用户管理与审计日志 Diff 查询控制器
+│           ├── integration_test.go                   # 端到端 HTTP + gRPC 集成测试
+│           ├── queues_test.go                        # 队列 API 与解码链路测试
+│           └── releases_oidc_test.go                 # 灰度发布签名下载与 OIDC PKCE 登录流程测试
+│
+├── agent/                                            # [节点探针] 轻量零入站端口宿主机执行端（常驻内存 <= 25MB）
+│   ├── cmd/
+│   │   └── agent/
+│   │       └── main.go                               # Agent 启动入口（--version 自检、配置与驱动装配、优雅退出与自升级退出码处理）
+│   └── internal/
+│       ├── config/
+│       │   └── config.go                             # 启动参数、YAML、环境变量与本地数据目录初始化
+│       ├── boltstore/
+│       │   ├── store.go                              # bbolt 嵌入式 KV 存储（节点凭证、Cron 离线快照、待补传运行记录、幂等键）
+│       │   └── store_test.go
+│       ├── client/
+│       │   ├── client.go                             # 反向长连接守护（直连 gRPC + WSS 自动降级、RegisterNode + Control/Telemetry 双通道）
+│       │   ├── backoff.go                            # 带 ±20% 抖动的指数退避重连算法（1s -> 60s，稳态 30s 自动复位）
+│       │   └── client_test.go
+│       ├── collector/
+│       │   ├── collector.go                          # gopsutil/v4 主机画像与 CPU/内存/磁盘/网络/负载轻量采集器
+│       │   └── collector_test.go
+│       ├── procmgr/
+│       │   ├── manager.go                            # ProcessDriver 路由调度器（Supervisor/Systemd/Mock 指令执行、状态同步与配置下发）
+│       │   └── manager_test.go
+│       ├── cronrunner/
+│       │   ├── runner.go                             # robfig/cron/v3 离线自治调度引擎、SKIP/PARALLEL/REPLACE 并发控制、进程组强杀与断点补传
+│       │   ├── http_exec.go                          # HTTP 类型 Cron 作业执行器（支持自定义 Method/Headers/Body 与响应摘要捕获）
+│       │   ├── runner_test.go
+│       │   └── http_exec_test.go
+│       ├── logmgr/
+│       │   ├── manager.go                            # 活跃 LogTailer 会话生命周期管理器与 Telemetry PushLogStream 桥接
+│       │   └── manager_test.go
+│       └── upgrader/
+│           ├── upgrader.go                           # 灰度自升级执行器（流式下载、SHA-256 校验、--version 预检、原子替换与 systemd 重启）
+│           └── upgrader_test.go
+│
+├── web/                                              # [前端控制台] Vue 3 + TypeScript + Vite 6 + Pinia + Naive UI
+│   ├── package.json                                  # 前端依赖与构建/类型检查/Lint 脚本
+│   ├── tsconfig.json                                 # TypeScript 严格编译配置
+│   ├── vite.config.ts                                # Vite 配置（开发代理 /api & /grpc-ws，构建输出至 ../center/ui/dist）
+│   ├── eslint.config.mjs                             # ESLint 9 Flat Config（Vue 3 + TypeScript + Prettier）
+│   ├── index.html                                    # SPA HTML 入口
+│   ├── public/
+│   │   └── .gitkeep                                  # 公共静态资源占位
+│   └── src/
+│       ├── main.ts                                   # Vue 应用初始化（Pinia / Router / Naive UI 全局挂载）
+│       ├── App.vue                                   # 应用主框架、深色运维主题 (darkTheme)、全局导航与 SSE 生命周期绑定
+│       ├── env.d.ts                                  # Vite / Vue 类型声明
+│       ├── styles/
+│       │   └── main.css                              # 全局样式、滚动条与运维终端布局定制
+│       ├── api/
+│       │   └── client.ts                             # Axios 拦截器、Token 续期/401 处理与全业务域强类型 REST API 封装
+│       ├── composables/
+│       │   └── useRealtimeStream.ts                  # 全局唯一 SSE 长连接复用器（指数退避重连与多事件订阅分发）
+│       ├── router/
+│       │   └── index.ts                              # 路由表、登录态/RBAC 权限守卫与 OIDC 回调处理
+│       ├── stores/                                   # Pinia 全局状态库
+│       │   ├── auth.ts                               # 登录态、当前用户信息、权限码校验与 OIDC 状态
+│       │   ├── nodes.ts                              # 节点实时列表、在线状态、主机指标快照与增量 SSE 同步
+│       │   └── tasks.ts                              # 全局异步任务队列、实时进度追踪与抽屉联动状态
+│       ├── components/                               # 跨页面高复用运维组件
+│       │   ├── LogTerminal.vue                       # 基于 @xterm/xterm + FitAddon 的 60fps 实时日志终端（搜索/暂停/清屏/丢弃提示）
+│       │   ├── DiffViewer.vue                        # 审计日志与配置变更 Unified Diff 高亮对比视图
+│       │   └── AsyncTaskDrawer.vue                   # 全局异步指令实时执行进度抽屉（支持多节点明细查看）
+│       └── views/                                    # 9 大核心业务视图
+│           ├── LoginView.vue                         # 本地账号登录与 OIDC 单点登录入口
+│           ├── DashboardView.vue                     # 全局运营大盘（节点存活率、集群水位、异常进程、队列积压与近期告警）
+│           ├── NodesView.vue                         # 节点管理、标签编辑、实时资源监控与 Agent 一键接入脚本生成
+│           ├── ProcessesView.vue                     # Supervisor/Systemd/Mock 进程启停重启、配置编辑下发与实时日志终端抽屉
+│           ├── CronJobsView.vue                      # 秒级 Shell/HTTP Cron 编排、路由策略、手动补跑、强杀与执行历史明细
+│           ├── QueuesView.vue                        # 队列连接（含 SSH 隧道）、解码链配置预览、积压速率大盘、DLQ 重推与清空
+│           ├── AlertsView.vue                        # 五类告警渠道、规则策略、维护静默窗与告警事件处理流水
+│           ├── ReleasesView.vue                      # 多架构 Agent 二进制版本上传管理与按节点/标签灰度自升级控制台
+│           └── AuditRbacView.vue                     # 角色权限矩阵、用户授权管理与全量操作审计（含 Diff 弹窗）
+│
+├── deploy/                                           # [部署与运维套件] Linux 生产环境标准化交付物
+│   ├── config/
+│   │   ├── center.example.yaml                       # Center 生产配置模板（DB / HTTP / gRPC / TLS / OIDC / 存储路径）
+│   │   └── agent.example.yaml                        # Agent 生产配置模板（连接地址 / WSS 降级 / 驱动选择 / bbolt 路径）
+│   ├── systemd/
+│   │   ├── server-center.service                     # Center systemd 守护服务单元
+│   │   └── server-agent.service                      # Agent systemd 守护单元（KillMode=process + Restart=always 支持无感自升级）
+│   ├── nginx/
+│   │   └── server-center.conf                        # Nginx 反向代理模板（关闭 SSE 缓冲、透传 /grpc-ws 与 gRPC HTTP/2）
+│   └── scripts/
+│       ├── install-center.sh                         # CentOS / Ubuntu 一键安装部署与初始化 Center 脚本
+│       └── install-agent.sh                          # 业务节点零入站端口一键注册安装 Agent 脚本
+│
+├── data/                                             # [运行期数据目录 · Git 忽略] 本地调试默认 SQLite (center.db) / bbolt / 上传包存储
+└── dist/                                             # [构建产物目录 · Git 忽略] build.ps1 / Makefile 输出的多平台静态二进制
 ```
 
 ---
