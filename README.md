@@ -313,7 +313,8 @@ pnpm --dir web dev
 
 ```powershell
 # Windows 11 PowerShell：构建前端并输出 Windows + Linux amd64 全静态二进制（CGO_ENABLED=0）
-.\build.ps1 -Version v1.0.0 -RunTests
+.\build.ps1 -Version v1.0.0 -RunTests # 全量发布
+.\build.ps1 -SkipWeb # 只改了后端 Go 代码（未动 web/）
 ```
 
 或使用 Linux/macOS `Makefile`：
@@ -347,16 +348,29 @@ $env:SC_BOOTSTRAP_TOKEN = "bt_dev_default_token"
 ### 1. 部署控制中心（Center）
 
 ```bash
+sha256sum -c ./dist/server-center-linux-amd64.sha256
 sudo ./deploy/scripts/install-center.sh \
   --binary ./dist/server-center-linux-amd64 \
   --public-url https://ops.example.com
 ```
 
+脚本会自动完成:
+
+1. 创建低权限系统账号 servercenter 及目录 /opt/server-center/{bin,data,releases}、/etc/server-center/。
+2. 自动生成随机高强度 SC_MASTER_KEY 和 SC_JWT_SECRET 写入 /etc/server-center/center.env（权限 0600）。
+3. 拷贝配置模板至 /etc/server-center/center.yaml，默认开箱使用纯 Go SQLite（/opt/server-center/data/center.db）。
+4. 注册并启动 systemd 服务 server-center（开机自启）。
+   生产安全与配置必查项（编辑 /etc/server-center/center.yaml 后执行 sudo systemctl restart server-center）：
+
+- 修改默认管理员密码与初始 Token：模板中默认为 admin / ChangeMe123! 及 bt_replace_with_initial_token，首次上线务必修改或在控制台登录后立即改密并轮换接入令牌。
+- 数据库选型：中小规模直接用内置 SQLite 即可；若需高可用/外部库，可将 database.driver 改为 mysql 或 postgres 并填写 dsn。
+
 配置反向代理参考 [deploy/nginx/server-center.conf](deploy/nginx/server-center.conf)（已针对 SSE 关闭 `proxy_buffering` 并透传 `/grpc-ws` 与 `/servercenter.v1.`）。
 
-### 2. 接入业务节点（Agent，零入站端口）
+### 2. 接入业务节点（Agent，零入站端口，支持多台业务服务器接入节点）
 
 ```bash
+# token 获取：先登录管理后台 → 进入 节点资产 → 打开接入向导，生成一个 Bootstrap Token（例如 bt_xxxxxxxx）
 sudo ./deploy/scripts/install-agent.sh \
   --binary ./dist/server-agent-linux-amd64 \
   --grpc-addr ops.example.com:9090 \
@@ -365,4 +379,104 @@ sudo ./deploy/scripts/install-agent.sh \
   --env prod
 ```
 
+### 3. 控制中心健康检查与运行日志
+
+```bash
+curl -s http://127.0.0.1:8080/healthz
+sudo systemctl status server-center
+sudo journalctl -u server-center -f
+```
+
+### 4. 业务节点 Agent 日志与常驻内存检查（预期 <= 25~30MB）
+
+```bash
+sudo systemctl status server-agent
+sudo journalctl -u server-agent -f
+ps -o pid,rss,vsz,comm -C server-agent
+```
+
 `server-agent.service` 内置 `KillMode=process` 与 `Restart=always`，保证远程灰度自升级时绝不误杀受管业务进程并在 2 秒内自动以新版本拉起。
+
+---
+
+## 线上迭代升级与回滚指引
+
+由于前端 SPA 已通过 `go:embed` 内嵌至控制中心单二进制，且后端启动时自动执行 GORM `AutoMigrate`（向后兼容自动补齐新表/新字段），后续版本迭代无需重跑安装脚本，也不会影响既有配置（`/etc/server-center/`）与数据（`/opt/server-center/data/`）。
+
+### 1. 控制中心（`server-center`）标准升级步骤
+
+#### ① 本地编译最新产物
+
+```powershell
+# 改动了前端（web/）或全量发布（含单测校验）
+.\build.ps1 -RunTests
+
+# 仅改动了后端 Go 代码（未动 web/），跳过前端构建加速
+.\build.ps1 -SkipWeb
+```
+
+> 若线上存在 ARM64 服务器，追加 `-IncludeArm64` 参数即可同步生成 `*-linux-arm64`。
+
+#### ② 仅上传 1 个二进制文件到控制中心 `/tmp`
+
+> 先上传到 `/tmp` 而非直接覆盖运行中的 `/opt/server-center/bin/server-center`，可避免 Linux 报 `Text file busy` 错误。
+
+```powershell
+scp .\dist\server-center-linux-amd64 root@<CENTER_IP>:/tmp/server-center-linux-amd64
+```
+
+#### ③ 备份、原子替换并重启服务
+
+登录控制中心服务器执行：
+
+```bash
+# 1. 备份当前版本二进制（用于异常秒级回滚）
+sudo cp /opt/server-center/bin/server-center /opt/server-center/bin/server-center.bak
+
+# 2. （若本次改动涉及数据库模型 center/internal/model，建议顺手备份 SQLite）
+sudo cp /opt/server-center/data/center.db /opt/server-center/data/center.db.bak.$(date +%F_%H%M)
+
+# 3. 原子替换二进制并保持正确属主与可执行权限
+sudo install -m 0755 -o servercenter -g servercenter /tmp/server-center-linux-amd64 /opt/server-center/bin/server-center
+
+# 4. 重启控制中心（在线的 Agent 会在 1~2 秒内自动重连恢复，业务不受影响）
+sudo systemctl restart server-center
+```
+
+#### ④ 升级后验收
+
+```bash
+curl -s http://127.0.0.1:8080/healthz
+sudo systemctl status server-center
+sudo journalctl -u server-center -n 50 --no-pager
+```
+
+> 若本次包含前端页面或静态资源（如 `favicon`）改动，浏览器按 `Ctrl + F5` 强刷缓存即可看到最新效果。
+
+### 2. 控制中心快速回滚
+
+如新版本出现异常，可立即切回上一个二进制版本（如有表结构不兼容变更，一并恢复对应数据库备份）：
+
+```bash
+sudo install -m 0755 -o servercenter -g servercenter /opt/server-center/bin/server-center.bak /opt/server-center/bin/server-center
+sudo systemctl restart server-center
+```
+
+### 3. 业务节点（`server-agent`）灰度自升级
+
+如果版本迭代涉及 `agent/` 或 `proto/` 协议变更，**无需逐台 SSH 登录业务服务器手动替换**：
+
+1. **先升级控制中心（`server-center`）**，确保服务端兼容新协议。
+2. 登录管理后台 → 进入 **「灰度版本发布（Releases）」** 页面。
+3. 上传最新编译的 `dist/server-agent-linux-amd64`（可选同时上传 `linux-arm64`），填写版本号与变更说明。
+4. 按节点或标签（如先 `env=staging`，验证无误再 `env=prod`）下发灰度自升级任务；Agent 会自动完成签名下载 → SHA-256 校验 → `--version` 自检 → 原子替换 → `systemd` 无感重启，不中断受管业务进程。
+
+### 4. 按改动范围的升级检查清单
+
+| 本次改动范围                                      | 本地编译方式            | 线上需要更新的对象                                    | 额外注意事项                                            |
+| ------------------------------------------------- | ----------------------- | ----------------------------------------------------- | ------------------------------------------------------- |
+| 仅改前端（`web/`）                                | `.\build.ps1`           | 仅替换 `server-center` 二进制                         | Agent 无需变动；浏览器 `Ctrl + F5` 强刷                 |
+| 仅改控制中心后端（`center/`）                     | `.\build.ps1 -SkipWeb`  | 仅替换 `server-center` 二进制                         | Agent 无需变动                                          |
+| 改动数据模型（`center/internal/model`）           | `.\build.ps1 -RunTests` | 替换 `server-center` 二进制                           | 重启前先备份 `center.db`（或导出 MySQL/PG）             |
+| 新增配置项（`deploy/config/center.example.yaml`） | 按需编译                | 替换 `server-center` 二进制                           | 对照 `/etc/server-center/center.yaml` 按需补充新字段    |
+| 改动探针或协议（`agent/`、`proto/`）              | `.\build.ps1 -RunTests` | 先替换 `server-center`，再后台灰度推送 `server-agent` | 通过控制台「灰度版本发布」一键滚动升级，无需 SSH 业务机 |
