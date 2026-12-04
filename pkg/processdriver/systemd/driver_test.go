@@ -176,3 +176,120 @@ func TestSystemdDriverListControlReloadWriteConfigAndLogs(t *testing.T) {
 		t.Fatalf("expected ErrLogNotConfigured for journal-only unit, got %v", err)
 	}
 }
+
+func TestSystemdDriverCompatibilityAndProductionSafetyGuards(t *testing.T) {
+	ctx := context.Background()
+	unitDir := t.TempDir()
+
+	runner := &fakeRunner{
+		outputs: map[string][]byte{
+			"list-units": []byte(
+				"server-center.service loaded active running Server Center\n" +
+					"server-agent.service loaded active running Server Agent\n" +
+					"sshd.service loaded active running OpenSSH server daemon\n" +
+					"systemd-journald.service loaded active running Journal Service\n" +
+					"syslog.service not-found inactive dead syslog.service\n" +
+					"legacy.service masked inactive dead legacy.service\n" +
+					"app-worker.service loaded active running App Worker\n",
+			),
+			"show --no-pager --property=Id,ActiveState": []byte(
+				"Id=server-center.service\nActiveState=active\nSubState=running\nMainPID=101\n\n" +
+					"Id=server-agent.service\nActiveState=active\nSubState=running\nMainPID=102\n\n" +
+					"Id=sshd.service\nActiveState=active\nSubState=running\nMainPID=103\n\n" +
+					"Id=systemd-journald.service\nActiveState=active\nSubState=running\nMainPID=104\n\n" +
+					"Id=app-worker.service\nActiveState=active\nSubState=running\nMainPID=105\n",
+			),
+		},
+	}
+
+	drv := New(Config{
+		UnitDir: unitDir,
+		Runner:  runner,
+	})
+
+	// 1. List must filter out not-found / masked ghost units.
+	procs, err := drv.List(ctx)
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	for _, p := range procs {
+		if p.Name == "syslog.service" || p.Name == "legacy.service" {
+			t.Fatalf("ghost unit %s should have been filtered out", p.Name)
+		}
+		if p.FullName() != p.Name {
+			t.Fatalf("systemd FullName() must not prepend group prefix: got %q want %q", p.FullName(), p.Name)
+		}
+	}
+
+	// 2. Legacy Supervisor-style "group:unit.service" prefix must be stripped transparently.
+	if err := drv.Restart(ctx, "server:server-center.service"); err != nil {
+		t.Fatalf("Restart with legacy group prefix failed: %v", err)
+	}
+	lastCall := strings.Join(runner.calls[len(runner.calls)-1], " ")
+	if lastCall != "systemctl restart server-center.service" {
+		t.Fatalf("expected stripped unit name in systemctl call, got %q", lastCall)
+	}
+
+	// 3. Restarting server-agent.service must use --no-block to avoid self-termination deadlock.
+	if err := drv.Restart(ctx, "server:server-agent.service"); err != nil {
+		t.Fatalf("Restart server-agent failed: %v", err)
+	}
+	lastCall = strings.Join(runner.calls[len(runner.calls)-1], " ")
+	if lastCall != "systemctl restart --no-block server-agent.service" {
+		t.Fatalf("expected non-blocking self-restart for server-agent, got %q", lastCall)
+	}
+
+	// 4. Protected OS units and platform core units must block destructive stop/config operations.
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"stop sshd", func() error { return drv.Stop(ctx, "sshd.service", true) }},
+		{"restart sshd", func() error { return drv.Restart(ctx, "sshd.service") }},
+		{"stop systemd-journald", func() error { return drv.Stop(ctx, "systemd-journald.service", true) }},
+		{"stop server-agent", func() error { return drv.Stop(ctx, "server-agent.service", true) }},
+		{"stop server-center", func() error { return drv.Stop(ctx, "server-center.service", true) }},
+		{"write sshd unit", func() error {
+			return drv.WriteConfig(ctx, "sshd.service", []byte("[Service]\nExecStart=/bin/true\n"), false)
+		}},
+		{"delete server-center unit", func() error { return drv.DeleteConfig(ctx, "server-center.service", false) }},
+	} {
+		if err := tc.fn(); !errors.Is(err, processdriver.ErrProtectedUnit) {
+			t.Fatalf("%s: expected ErrProtectedUnit, got %v", tc.name, err)
+		}
+	}
+
+	// 5. Wildcard group "server:*" must exclude protected platform units (server-center / server-agent).
+	if err := drv.Stop(ctx, "server:*", true); !errors.Is(err, processdriver.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound when all wildcard matches are protected units, got %v", err)
+	}
+
+	// 6. WriteConfig must reject malformed unit files lacking [Service] + ExecStart.
+	if err := drv.WriteConfig(ctx, "app-bad.service", []byte("[Unit]\nDescription=Broken\n"), false); !errors.Is(err, processdriver.ErrInvalidConfigPath) {
+		t.Fatalf("expected ErrInvalidConfigPath for invalid unit content, got %v", err)
+	}
+}
+
+func TestParseActiveUptimeAcrossLocalesAndTimezones(t *testing.T) {
+	cst := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 3, 15, 52, 27, 0, cst)
+
+	cases := []struct {
+		name    string
+		raw     string
+		wantSec int64
+	}{
+		{"english CST", "Thu 2026-12-03 15:22:27 CST", 1800},
+		{"chinese weekday CST", "四 2026-12-03 15:22:27 CST", 1800},
+		{"japanese weekday CST", "木 2026-12-03 15:22:27 CST", 1800},
+		{"utc timestamp", "Thu 2026-12-03 07:22:27 UTC", 1800},
+		{"no weekday", "2026-12-03 15:22:27 CST", 1800},
+		{"empty", "", 0},
+		{"n/a", "n/a", 0},
+	}
+	for _, tc := range cases {
+		if got := parseActiveUptime(tc.raw, now); got != tc.wantSec {
+			t.Fatalf("%s: parseActiveUptime(%q) = %d, want %d", tc.name, tc.raw, got, tc.wantSec)
+		}
+	}
+}

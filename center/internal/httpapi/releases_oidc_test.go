@@ -219,8 +219,8 @@ func TestReleasesAndOIDCHTTPEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected oidc callback response: %+v", cbResp)
 	}
 
-	// 3. Use OIDC-issued super_admin JWT to upload a multi-arch Agent release binary.
-	binContent := []byte("ELF-agent-v3.2.0-binary-content")
+	// 3. Use OIDC-issued super_admin JWT to upload a multi-arch Agent release binary (> 256KB to verify audit middleware never truncates uploads).
+	binContent := bytes.Repeat([]byte("ELF-agent-v3.2.0-binary-content\n"), 16*1024)
 	expectedSum := sha256.Sum256(binContent)
 	expectedSHA := hex.EncodeToString(expectedSum[:])
 

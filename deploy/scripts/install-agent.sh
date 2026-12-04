@@ -131,6 +131,12 @@ WantedBy=multi-user.target
 EOF
 fi
 
+# CentOS 7 (systemd < 231, cgroup v1) does not support MemoryHigh/MemoryMax; map cleanly to MemoryLimit.
+SYSTEMD_VER="$(systemctl --version 2>/dev/null | head -n 1 | awk '{print $2}' || echo 0)"
+if [[ "${SYSTEMD_VER}" =~ ^[0-9]+$ ]] && (( SYSTEMD_VER > 0 && SYSTEMD_VER < 231 )); then
+  sed -i '/^MemoryHigh=/d; s/^MemoryMax=/MemoryLimit=/' /etc/systemd/system/server-agent.service
+fi
+
 systemctl daemon-reload
 systemctl enable --now server-agent
 systemctl --no-pager --full status server-agent || true

@@ -104,7 +104,7 @@ server-center/
 │   │   │   ├── supervisor_test.go
 │   │   │   └── xmlrpc_test.go
 │   │   ├── systemd/                                  # Linux systemd 驱动
-│   │   │   ├── driver.go                             # SystemdDriver 实现（状态归一化、通配组管控、unit 原子下发与 daemon-reload）
+│   │   │   ├── driver.go                             # SystemdDriver（LC_ALL=C 多语言解析、核心 OS/平台服务硬保护、unit 校验与失败自动回滚）
 │   │   │   └── driver_test.go
 │   │   └── mock/                                     # 本地开发与自动化测试沙箱驱动
 │   │       ├── driver.go                             # MockDriver（Windows 免依赖联调与模拟进程日志输出）
@@ -160,7 +160,7 @@ server-center/
 │       │   ├── rbac.go                               # 二维权限矩阵（功能权限码 + 节点 Label Selector 作用域过滤与通配校验）
 │       │   └── rbac_test.go
 │       ├── audit/
-│       │   ├── audit.go                              # 只追加不可篡改审计日志服务、LCS Unified Diff 计算与敏感字段脱敏
+│       │   ├── audit.go                              # 只追加不可篡改审计日志服务、LCS Unified Diff、敏感脱敏与无截断流式中间件
 │       │   └── audit_test.go
 │       ├── session/
 │       │   └── manager.go                            # 在线 Agent 会话注册表、心跳超时巡检、同步/异步指令派发与 AsyncTask 状态跟踪
@@ -185,6 +185,8 @@ server-center/
 │       │   └── server.go                             # NodeControlService & NodeTelemetryService gRPC 服务端实现（含凭证校验与流生命周期）
 │       └── httpapi/                                  # Gin HTTP API 网关、鉴权/审计中间件与模块化控制器
 │           ├── router.go                             # 路由总装（/healthz、/grpc-ws、/api/v1/*、节点/进程/任务/日志/SSE 控制器与 SPA 托管）
+│           ├── process_guard.go                      # 进程操作网关安全护栏（systemd 名称归一化与系统/平台核心服务硬保护）
+│           ├── process_guard_test.go                 # 进程安全护栏单元测试
 │           ├── oidc.go                               # OIDC 公开配置、登录跳转与回调换签 JWT 控制器
 │           ├── cron.go                               # Cron 作业 CRUD、启停、手动补跑、运行历史查询与远程强杀控制器
 │           ├── queues.go                             # 队列连接/解码管道 CRUD、连通测试、水位统计、消息预览、DLQ 重推/删除与 Purge 控制器
@@ -193,7 +195,7 @@ server-center/
 │           ├── rbac_audit.go                         # RBAC 权限拦截中间件、节点作用域校验、角色/用户管理与审计日志 Diff 查询控制器
 │           ├── integration_test.go                   # 端到端 HTTP + gRPC 集成测试
 │           ├── queues_test.go                        # 队列 API 与解码链路测试
-│           └── releases_oidc_test.go                 # 灰度发布签名下载与 OIDC PKCE 登录流程测试
+│           └── releases_oidc_test.go                 # 灰度发布大包上传/签名下载与 OIDC PKCE 登录流程测试
 │
 ├── agent/                                            # [节点探针] 轻量零入站端口宿主机执行端（常驻内存 <= 25MB）
 │   ├── cmd/
@@ -234,7 +236,9 @@ server-center/
 │   ├── eslint.config.mjs                             # ESLint 9 Flat Config（Vue 3 + TypeScript + Prettier）
 │   ├── index.html                                    # SPA HTML 入口
 │   ├── public/
-│   │   └── .gitkeep                                  # 公共静态资源占位
+│   │   ├── .gitkeep                                  # 公共静态资源占位
+│   │   ├── favicon.svg                               # 矢量品牌 Favicon（复用 Server Center 脉冲波形图标）
+│   │   └── favicon.ico                               # 多尺寸抗锯齿 ICO 图标（16/32/48px）
 │   └── src/
 │       ├── main.ts                                   # Vue 应用初始化（Pinia / Router / Naive UI 全局挂载）
 │       ├── App.vue                                   # 应用主框架、深色运维主题 (darkTheme)、全局导航与 SSE 生命周期绑定
@@ -259,7 +263,7 @@ server-center/
 │           ├── LoginView.vue                         # 本地账号登录与 OIDC 单点登录入口
 │           ├── DashboardView.vue                     # 全局运营大盘（节点存活率、集群水位、异常进程、队列积压与近期告警）
 │           ├── NodesView.vue                         # 节点管理、标签编辑、实时资源监控与 Agent 一键接入脚本生成
-│           ├── ProcessesView.vue                     # Supervisor/Systemd/Mock 进程启停重启、配置编辑下发与实时日志终端抽屉
+│           ├── ProcessesView.vue                     # Supervisor/Systemd/Mock 进程管控（系统服务保护/二次确认/配置托管与实时日志终端）
 │           ├── CronJobsView.vue                      # 秒级 Shell/HTTP Cron 编排、路由策略、手动补跑、强杀与执行历史明细
 │           ├── QueuesView.vue                        # 队列连接（含 SSH 隧道）、解码链配置预览、积压速率大盘、DLQ 重推与清空
 │           ├── AlertsView.vue                        # 五类告警渠道、规则策略、维护静默窗与告警事件处理流水
@@ -277,7 +281,7 @@ server-center/
 │   │   └── server-center.conf                        # Nginx 反向代理模板（关闭 SSE 缓冲、透传 /grpc-ws 与 gRPC HTTP/2）
 │   └── scripts/
 │       ├── install-center.sh                         # CentOS / Ubuntu 一键安装部署与初始化 Center 脚本
-│       └── install-agent.sh                          # 业务节点零入站端口一键注册安装 Agent 脚本
+│       └── install-agent.sh                          # 业务节点零入站端口一键注册安装脚本（自动适配 CentOS 7 / Ubuntu systemd 与 Supervisor）
 │
 ├── data/                                             # [运行期数据目录 · Git 忽略] 本地调试默认 SQLite (center.db) / bbolt / 上传包存储
 └── dist/                                             # [构建产物目录 · Git 忽略] build.ps1 / Makefile 输出的多平台静态二进制

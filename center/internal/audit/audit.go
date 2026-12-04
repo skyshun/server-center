@@ -210,6 +210,11 @@ func RecordDenied(c *gin.Context, rec *Recorder, claims *auth.UserClaims, module
 	})
 }
 
+type replayReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
 // Middleware intercepts all authenticated write operations (POST/PUT/PATCH/DELETE),
 // assigns an X-Trace-ID, and appends an immutable sanitized audit entry with Unified Diff.
 func Middleware(rec *Recorder, getClaims func(*gin.Context) *auth.UserClaims) gin.HandlerFunc {
@@ -228,11 +233,19 @@ func Middleware(rec *Recorder, getClaims func(*gin.Context) *auth.UserClaims) gi
 			return
 		}
 
-		// Capture a bounded copy of request JSON body as fallback After snapshot.
+		// Capture a bounded copy of non-binary request JSON bodies as fallback After snapshot,
+		// without ever truncating c.Request.Body (and skip multipart/binary uploads completely).
 		var rawBody []byte
-		if c.Request.Body != nil {
-			rawBody, _ = io.ReadAll(io.LimitReader(c.Request.Body, maxBodyBytes))
-			c.Request.Body = io.NopCloser(bytes.NewReader(rawBody))
+		contentType := strings.ToLower(strings.TrimSpace(c.GetHeader("Content-Type")))
+		isBinaryUpload := strings.HasPrefix(contentType, "multipart/form-data") ||
+			strings.HasPrefix(contentType, "application/octet-stream")
+		if c.Request.Body != nil && !isBinaryUpload {
+			origBody := c.Request.Body
+			rawBody, _ = io.ReadAll(io.LimitReader(origBody, maxBodyBytes))
+			c.Request.Body = replayReadCloser{
+				Reader: io.MultiReader(bytes.NewReader(rawBody), origBody),
+				Closer: origBody,
+			}
 		}
 
 		c.Next()

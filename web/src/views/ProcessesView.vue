@@ -12,12 +12,14 @@ import {
   NFormItem,
   NInput,
   NModal,
+  NPopconfirm,
   NSelect,
   NSpace,
   NSwitch,
   NTabPane,
   NTabs,
   NTag,
+  NTooltip,
   useMessage,
   type DataTableColumns,
 } from 'naive-ui';
@@ -49,8 +51,108 @@ const activeTab = ref<'processes' | 'configs'>('processes');
 const selectedNodeId = ref<string | null>(
   typeof route.query.node_id === 'string' ? route.query.node_id : null
 );
+const driverFilter = ref<string | null>(null);
 const stateFilter = ref<string | null>(null);
 const keyword = ref('');
+const hideSystemUnits = ref(true);
+
+const PROTECTED_OS_UNITS = new Set([
+  'sshd.service',
+  'ssh.service',
+  'dbus.service',
+  'dbus-broker.service',
+  'network.service',
+  'networkmanager.service',
+  'networking.service',
+  'firewalld.service',
+  'iptables.service',
+  'ip6tables.service',
+  'nftables.service',
+  'ufw.service',
+  'polkit.service',
+  'auditd.service',
+  'rsyslog.service',
+  'syslog.service',
+  'crond.service',
+  'cron.service',
+  'lvm2-lvmetad.service',
+  'multipathd.service',
+  'rpcbind.service',
+]);
+
+const HIDDEN_OS_NOISE_UNITS = new Set([
+  'chronyd.service',
+  'ntpd.service',
+  'irqbalance.service',
+  'tuned.service',
+  'sysstat.service',
+  'atd.service',
+  'avahi-daemon.service',
+  'postfix.service',
+  'acpid.service',
+  'abrt-ccpp.service',
+  'abrtd.service',
+  'kdump.service',
+  'rhel-readonly.service',
+  'rhel-dmesg.service',
+  'rhel-domainname.service',
+  'rhel-import-state.service',
+  'rhel-loadmodules.service',
+  'microcode.service',
+  'vmtoolsd.service',
+  'qemu-guest-agent.service',
+  'cloud-init.service',
+  'cloud-final.service',
+  'cloud-config.service',
+  'cloud-init-local.service',
+  'snapd.service',
+  'unattended-upgrades.service',
+  'udisks2.service',
+  'accounts-daemon.service',
+  'multipathd.service',
+  'thermald.service',
+]);
+
+type ProtectionLevel = 'none' | 'platform-core' | 'os-critical';
+
+function isProtectedOSUnit(p: NodeProcess): boolean {
+  if (p.driver !== 'systemd') return false;
+  const u = (p.name || '').trim().toLowerCase();
+  if (PROTECTED_OS_UNITS.has(u)) return true;
+  return (
+    u.startsWith('systemd-') ||
+    u.startsWith('getty@') ||
+    u.startsWith('serial-getty@') ||
+    u.startsWith('user@')
+  );
+}
+
+function isPlatformCoreUnit(p: NodeProcess): boolean {
+  if (p.driver !== 'systemd') return false;
+  const u = (p.name || '').trim().toLowerCase();
+  return u === 'server-center.service' || u === 'server-agent.service';
+}
+
+function isHiddenOSUnit(p: NodeProcess): boolean {
+  if (p.driver !== 'systemd') return false;
+  const u = (p.name || '').trim().toLowerCase();
+  if (isProtectedOSUnit(p) || HIDDEN_OS_NOISE_UNITS.has(u)) return true;
+  return (
+    u.startsWith('lvm2-') ||
+    u.startsWith('kmod-') ||
+    u.startsWith('dracut-') ||
+    u.startsWith('plymouth-') ||
+    u.startsWith('rhel-') ||
+    u.startsWith('ebtables') ||
+    u.startsWith('blk-availability')
+  );
+}
+
+function getProtectionLevel(p: NodeProcess): ProtectionLevel {
+  if (isProtectedOSUnit(p)) return 'os-critical';
+  if (isPlatformCoreUnit(p)) return 'platform-core';
+  return 'none';
+}
 
 // Managed remote configs state
 const loadingConfigs = ref(false);
@@ -121,10 +223,20 @@ const nodeOptions = computed(() =>
   }))
 );
 
+const hiddenSystemUnitCount = computed(() => {
+  return nodesStore.processes.filter((p) => {
+    if (selectedNodeId.value && p.node_id !== selectedNodeId.value) return false;
+    if (driverFilter.value && p.driver !== driverFilter.value) return false;
+    return isHiddenOSUnit(p);
+  }).length;
+});
+
 const filteredProcesses = computed(() => {
   return nodesStore.processes.filter((p) => {
     if (selectedNodeId.value && p.node_id !== selectedNodeId.value) return false;
+    if (driverFilter.value && p.driver !== driverFilter.value) return false;
     if (stateFilter.value && p.state !== stateFilter.value) return false;
+    if (hideSystemUnits.value && isHiddenOSUnit(p)) return false;
     if (keyword.value.trim()) {
       const kw = keyword.value.trim().toLowerCase();
       const hay = `${p.name} ${p.group_name} ${p.driver} ${p.description}`.toLowerCase();
@@ -152,6 +264,9 @@ function parseTargetNodeIds(selectorJson: string): string[] {
 }
 
 function fullProgramName(p: NodeProcess): string {
+  // systemd units are always addressed by their real unit name (e.g. "server-center.service"),
+  // never with Supervisor's "group:name" prefix.
+  if (p.driver === 'systemd') return p.name;
   if (!p.group_name || p.name.startsWith(`${p.group_name}:`)) return p.name;
   return `${p.group_name}:${p.name}`;
 }
@@ -394,14 +509,38 @@ const columns: DataTableColumns<NodeProcess> = [
       h('span', { style: 'font-weight:500' }, nodesStore.nodeNameMap[row.node_id] || row.node_id),
   },
   {
-    title: '进程名',
+    title: '进程 / 服务名',
     key: 'name',
-    width: 210,
-    render: (row) =>
-      h('div', [
+    width: 245,
+    render: (row) => {
+      const level = getProtectionLevel(row);
+      return h('div', [
         h('div', { class: 'mono', style: 'font-weight:500' }, fullProgramName(row)),
-        h('div', { style: 'font-size:11px; color:#64748b' }, row.driver),
-      ]),
+        h(
+          NSpace,
+          { size: 4, align: 'center', style: 'margin-top:2px' },
+          {
+            default: () => [
+              h('span', { style: 'font-size:11px; color:#64748b' }, row.driver),
+              level === 'os-critical'
+                ? h(
+                    NTag,
+                    { size: 'tiny', type: 'warning', bordered: false },
+                    { default: () => '系统保护' }
+                  )
+                : null,
+              level === 'platform-core'
+                ? h(
+                    NTag,
+                    { size: 'tiny', type: 'info', bordered: false },
+                    { default: () => '平台核心' }
+                  )
+                : null,
+            ],
+          }
+        ),
+      ]);
+    },
   },
   {
     title: '状态',
@@ -441,8 +580,36 @@ const columns: DataTableColumns<NodeProcess> = [
     title: '操作',
     key: 'actions',
     width: 270,
-    render: (row) =>
-      h(
+    render: (row) => {
+      const level = getProtectionLevel(row);
+      const targetName = fullProgramName(row);
+      const nodeLabel = nodesStore.nodeNameMap[row.node_id] || row.node_id;
+      const stopBlocked = level === 'os-critical' || level === 'platform-core';
+      const restartBlocked = level === 'os-critical';
+
+      const stopBtn = h(
+        NButton,
+        {
+          size: 'tiny',
+          secondary: true,
+          type: 'warning',
+          disabled: stopBlocked || row.state === 'STOPPED' || row.state === 'EXITED',
+        },
+        { default: () => '停止' }
+      );
+
+      const restartBtn = h(
+        NButton,
+        {
+          size: 'tiny',
+          secondary: true,
+          type: 'info',
+          disabled: restartBlocked,
+        },
+        { default: () => '重启' }
+      );
+
+      return h(
         NSpace,
         { size: 6 },
         {
@@ -461,29 +628,55 @@ const columns: DataTableColumns<NodeProcess> = [
                 )
               : null,
             canOperate.value
-              ? h(
-                  NButton,
-                  {
-                    size: 'tiny',
-                    secondary: true,
-                    type: 'warning',
-                    disabled: row.state === 'STOPPED' || row.state === 'EXITED',
-                    onClick: () => runAction(row, 'stop'),
-                  },
-                  { default: () => '停止' }
-                )
+              ? stopBlocked
+                ? h(NTooltip, null, {
+                    trigger: () => stopBtn,
+                    default: () =>
+                      level === 'platform-core'
+                        ? '平台核心服务禁止远程停止（防控制面中断或节点失联），仅允许确认后重启'
+                        : '系统底层核心服务已锁定，禁止远程停止以防主机失联',
+                  })
+                : row.state === 'STOPPED' || row.state === 'EXITED'
+                  ? stopBtn
+                  : h(
+                      NPopconfirm,
+                      {
+                        positiveText: '确认停止',
+                        negativeText: '取消',
+                        positiveButtonProps: { type: 'error' },
+                        onPositiveClick: () => runAction(row, 'stop'),
+                      },
+                      {
+                        trigger: () => stopBtn,
+                        default: () =>
+                          `确认停止节点 ${nodeLabel} 上的 ${targetName}？停止后该业务/服务将立即中断。`,
+                      }
+                    )
               : null,
             canOperate.value
-              ? h(
-                  NButton,
-                  {
-                    size: 'tiny',
-                    secondary: true,
-                    type: 'info',
-                    onClick: () => runAction(row, 'restart'),
-                  },
-                  { default: () => '重启' }
-                )
+              ? restartBlocked
+                ? h(NTooltip, null, {
+                    trigger: () => restartBtn,
+                    default: () => '系统底层核心服务已锁定，禁止远程重启，请在宿主机终端谨慎操作',
+                  })
+                : h(
+                    NPopconfirm,
+                    {
+                      positiveText: '确认重启',
+                      negativeText: '取消',
+                      positiveButtonProps: {
+                        type: level === 'platform-core' ? 'warning' : 'primary',
+                      },
+                      onPositiveClick: () => runAction(row, 'restart'),
+                    },
+                    {
+                      trigger: () => restartBtn,
+                      default: () =>
+                        level === 'platform-core'
+                          ? `确认重启平台核心服务 ${targetName}（节点 ${nodeLabel}）？重启期间管理后台或该节点将短暂断连 1~3 秒。`
+                          : `确认重启节点 ${nodeLabel} 上的 ${targetName}？`,
+                    }
+                  )
               : null,
             h(
               NButton,
@@ -497,7 +690,8 @@ const columns: DataTableColumns<NodeProcess> = [
             ),
           ],
         }
-      ),
+      );
+    },
   },
 ];
 
@@ -617,9 +811,21 @@ onMounted(() => {
           "
           >刷新</NButton
         >
-        <NButton v-if="canOperate" size="small" secondary @click="handleReloadSelectedNode()"
-          >重载配置 (Reload)</NButton
+        <NPopconfirm
+          v-if="canOperate"
+          positive-text="确认重载"
+          negative-text="取消"
+          @positive-click="handleReloadSelectedNode()"
         >
+          <template #trigger>
+            <NButton size="small" secondary>重载配置 (Reload)</NButton>
+          </template>
+          {{
+            selectedNodeId
+              ? `确认对节点 ${nodesStore.nodeNameMap[selectedNodeId] || selectedNodeId} 执行配置重载？`
+              : `当前未指定单节点，确认对全部 ${nodesStore.onlineNodes.length} 台在线节点广播执行配置重载？`
+          }}
+        </NPopconfirm>
         <NButton v-if="canConfig" size="small" type="primary" @click="openCreateConfigModal"
           >新增远程托管配置</NButton
         >
@@ -629,32 +835,54 @@ onMounted(() => {
     <NTabs v-model:value="activeTab" type="line" animated>
       <NTabPane name="processes" :tab="`运行进程列表 (${filteredProcesses.length})`">
         <NCard size="small">
-          <NSpace style="margin-bottom: 14px" align="center">
-            <NSelect
-              v-model:value="selectedNodeId"
-              clearable
-              placeholder="按节点筛选"
-              style="width: 220px"
-              :options="nodeOptions"
-            />
-            <NSelect
-              v-model:value="stateFilter"
-              clearable
-              placeholder="按状态筛选"
-              style="width: 140px"
-              :options="[
-                { label: 'RUNNING', value: 'RUNNING' },
-                { label: 'STOPPED', value: 'STOPPED' },
-                { label: 'FATAL', value: 'FATAL' },
-                { label: 'BACKOFF', value: 'BACKOFF' },
-              ]"
-            />
-            <NInput
-              v-model:value="keyword"
-              clearable
-              placeholder="搜索进程名 / 分组 / 描述..."
-              style="width: 240px"
-            />
+          <NSpace style="margin-bottom: 14px" align="center" justify="space-between">
+            <NSpace align="center">
+              <NSelect
+                v-model:value="selectedNodeId"
+                clearable
+                placeholder="按节点筛选"
+                style="width: 210px"
+                :options="nodeOptions"
+              />
+              <NSelect
+                v-model:value="driverFilter"
+                clearable
+                placeholder="按引擎筛选"
+                style="width: 135px"
+                :options="[
+                  { label: 'supervisor', value: 'supervisor' },
+                  { label: 'systemd', value: 'systemd' },
+                  { label: 'mock', value: 'mock' },
+                ]"
+              />
+              <NSelect
+                v-model:value="stateFilter"
+                clearable
+                placeholder="按状态筛选"
+                style="width: 135px"
+                :options="[
+                  { label: 'RUNNING', value: 'RUNNING' },
+                  { label: 'STOPPED', value: 'STOPPED' },
+                  { label: 'FATAL', value: 'FATAL' },
+                  { label: 'BACKOFF', value: 'BACKOFF' },
+                ]"
+              />
+              <NInput
+                v-model:value="keyword"
+                clearable
+                placeholder="搜索进程名 / 分组 / 描述..."
+                style="width: 220px"
+              />
+            </NSpace>
+            <NSpace align="center" :size="8">
+              <NSwitch v-model:value="hideSystemUnits" size="small" />
+              <span style="font-size: 12px; color: #94a3b8">
+                隐藏系统底层服务
+                <template v-if="hideSystemUnits && hiddenSystemUnitCount > 0">
+                  （已隐藏 {{ hiddenSystemUnitCount }} 项）
+                </template>
+              </span>
+            </NSpace>
           </NSpace>
 
           <NDataTable

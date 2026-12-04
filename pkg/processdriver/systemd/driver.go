@@ -28,6 +28,9 @@ type execRunner struct{}
 
 func (execRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	// Force POSIX/C locale so systemctl output (timestamps, states, errors) is deterministic
+	// on non-English Linux hosts (e.g. LANG=zh_CN.UTF-8).
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
@@ -164,8 +167,19 @@ func (d *Driver) controlUnits(ctx context.Context, action, name string, wait boo
 	if err != nil {
 		return err
 	}
+	nonBlock := !wait
+	for _, unit := range units {
+		if err := validateUnitAction(action, unit); err != nil {
+			return err
+		}
+		// Restarting server-agent itself synchronously would terminate the agent mid-RPC
+		// before it can report completion; enqueue non-blocking restart instead.
+		if action == "restart" && isSelfAgentUnit(unit) {
+			nonBlock = true
+		}
+	}
 	args := []string{action}
-	if !wait {
+	if nonBlock {
 		args = append(args, "--no-block")
 	}
 	args = append(args, units...)
@@ -204,11 +218,18 @@ func (d *Driver) Reload(ctx context.Context) (added, changed, removed []string, 
 	return added, changed, removed, nil
 }
 
-// WriteConfig validates fileName strictly (preventing path traversal), atomically writes the unit file
-// inside UnitDir, and optionally runs `systemctl daemon-reload`.
+// WriteConfig validates fileName strictly (preventing path traversal and protected unit overwrites),
+// checks minimal systemd unit syntax, atomically writes the unit file inside UnitDir with automatic
+// rollback if daemon-reload fails, and optionally runs `systemctl daemon-reload` + `try-restart`.
 func (d *Driver) WriteConfig(ctx context.Context, fileName string, content []byte, autoReload bool) error {
 	cleanName, err := sanitizeUnitFileName(fileName)
 	if err != nil {
+		return err
+	}
+	if isProtectedSystemUnit(cleanName) || isPlatformCoreUnit(cleanName) {
+		return fmt.Errorf("%w: %s", processdriver.ErrProtectedUnit, cleanName)
+	}
+	if err := validateUnitContent(content); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(d.unitDir, 0o755); err != nil {
@@ -229,7 +250,36 @@ func (d *Driver) WriteConfig(ctx context.Context, fileName string, content []byt
 		return processdriver.ErrInvalidConfigPath
 	}
 
-	tmp, err := os.CreateTemp(d.unitDir, ".sc-unit-*.tmp")
+	prevBytes, prevErr := os.ReadFile(targetPath)
+	hadPrev := prevErr == nil
+
+	if err := writeUnitFileAtomic(d.unitDir, targetPath, content); err != nil {
+		return err
+	}
+
+	if autoReload {
+		_, _, _, err = d.Reload(ctx)
+		if err != nil {
+			// Roll back the modified/new file so a broken unit cannot linger on disk.
+			if hadPrev {
+				_ = writeUnitFileAtomic(d.unitDir, targetPath, prevBytes)
+			} else {
+				_ = os.Remove(targetPath)
+			}
+			_, _, _, _ = d.Reload(ctx)
+			return fmt.Errorf("daemon-reload failed (rolled back %s): %w", cleanName, err)
+		}
+		// If the unit is already active, try-restart applies the updated unit definition immediately
+		// without unexpectedly starting a stopped/new service, and surfaces restart errors.
+		if _, err := d.systemctl(ctx, "try-restart", cleanName); err != nil {
+			return fmt.Errorf("unit written and reloaded, but try-restart %s failed: %w", cleanName, err)
+		}
+	}
+	return nil
+}
+
+func writeUnitFileAtomic(unitDir, targetPath string, content []byte) error {
+	tmp, err := os.CreateTemp(unitDir, ".sc-unit-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp unit file: %w", err)
 	}
@@ -260,16 +310,6 @@ func (d *Driver) WriteConfig(ctx context.Context, fileName string, content []byt
 		return fmt.Errorf("atomic rename unit file: %w", err)
 	}
 	cleanup = false
-
-	if autoReload {
-		_, _, _, err = d.Reload(ctx)
-		if err != nil {
-			return err
-		}
-		// If the unit is already running, try-restart applies the updated unit definition immediately
-		// without unexpectedly starting a stopped/new service.
-		_, _ = d.systemctl(ctx, "try-restart", cleanName)
-	}
 	return nil
 }
 
@@ -279,6 +319,9 @@ func (d *Driver) DeleteConfig(ctx context.Context, fileName string, autoReload b
 	cleanName, err := sanitizeUnitFileName(fileName)
 	if err != nil {
 		return err
+	}
+	if isProtectedSystemUnit(cleanName) || isPlatformCoreUnit(cleanName) {
+		return fmt.Errorf("%w: %s", processdriver.ErrProtectedUnit, cleanName)
 	}
 	targetPath := filepath.Join(d.unitDir, cleanName)
 	absDir, err := filepath.Abs(d.unitDir)
@@ -365,6 +408,9 @@ func (d *Driver) resolveTargetUnits(ctx context.Context, name string) ([]string,
 		}
 		var matched []string
 		for _, p := range procs {
+			if isProtectedSystemUnit(p.Name) || isPlatformCoreUnit(p.Name) {
+				continue
+			}
 			if p.Group == prefix || strings.HasPrefix(p.Name, prefix+"-") || strings.HasPrefix(p.Name, prefix+":") {
 				matched = append(matched, p.Name)
 			}
@@ -428,6 +474,14 @@ func normalizeUnitName(name string) (string, error) {
 	if clean == "" {
 		return "", processdriver.ErrInvalidName
 	}
+	// Compatibility safeguard: strip legacy Supervisor-style "group:" prefixes
+	// (e.g. "server:server-center.service" -> "server-center.service").
+	if idx := strings.IndexByte(clean, ':'); idx > 0 {
+		clean = strings.TrimSpace(clean[idx+1:])
+	}
+	if clean == "" || strings.ContainsRune(clean, ':') {
+		return "", processdriver.ErrInvalidName
+	}
 	if err := validateToken(clean); err != nil {
 		return "", processdriver.ErrInvalidName
 	}
@@ -443,10 +497,97 @@ func validateToken(s string) error {
 	}
 	for _, r := range s {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
-			r == '-' || r == '_' || r == '.' || r == '@' || r == ':' {
+			r == '-' || r == '_' || r == '.' || r == '@' {
 			continue
 		}
 		return errors.New("invalid character in systemd unit identifier")
+	}
+	return nil
+}
+
+var protectedOSUnits = map[string]struct{}{
+	"sshd.service":           {},
+	"ssh.service":            {},
+	"dbus.service":           {},
+	"dbus-broker.service":    {},
+	"network.service":        {},
+	"networkmanager.service": {},
+	"networking.service":     {},
+	"firewalld.service":      {},
+	"iptables.service":       {},
+	"ip6tables.service":      {},
+	"nftables.service":       {},
+	"ufw.service":            {},
+	"polkit.service":         {},
+	"auditd.service":         {},
+	"rsyslog.service":        {},
+	"syslog.service":         {},
+	"crond.service":          {},
+	"cron.service":           {},
+	"lvm2-lvmetad.service":   {},
+	"multipathd.service":     {},
+	"rpcbind.service":        {},
+}
+
+func isProtectedSystemUnit(unit string) bool {
+	u := strings.ToLower(strings.TrimSpace(unit))
+	if _, ok := protectedOSUnits[u]; ok {
+		return true
+	}
+	return strings.HasPrefix(u, "systemd-") ||
+		strings.HasPrefix(u, "getty@") ||
+		strings.HasPrefix(u, "serial-getty@") ||
+		strings.HasPrefix(u, "user@")
+}
+
+func isPlatformCoreUnit(unit string) bool {
+	u := strings.ToLower(strings.TrimSpace(unit))
+	return u == "server-agent.service" || u == "server-center.service"
+}
+
+func isSelfAgentUnit(unit string) bool {
+	return strings.EqualFold(strings.TrimSpace(unit), "server-agent.service")
+}
+
+func validateUnitAction(action, unit string) error {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if isProtectedSystemUnit(unit) && (act == "stop" || act == "restart") {
+		return fmt.Errorf("%w: refusing to %s critical OS unit %s", processdriver.ErrProtectedUnit, act, unit)
+	}
+	if isPlatformCoreUnit(unit) && act == "stop" {
+		return fmt.Errorf("%w: refusing to stop platform control unit %s (use restart or host CLI instead)", processdriver.ErrProtectedUnit, unit)
+	}
+	return nil
+}
+
+func validateUnitContent(content []byte) error {
+	var hasServiceSection, hasExecStart bool
+	inService := false
+	sc := bufio.NewScanner(bytes.NewReader(content))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inService = strings.EqualFold(line, "[Service]")
+			if inService {
+				hasServiceSection = true
+			}
+			continue
+		}
+		if inService {
+			if idx := strings.IndexByte(line, '='); idx > 0 {
+				key := strings.TrimSpace(line[:idx])
+				val := strings.TrimSpace(line[idx+1:])
+				if strings.EqualFold(key, "ExecStart") && val != "" {
+					hasExecStart = true
+				}
+			}
+		}
+	}
+	if !hasServiceSection || !hasExecStart {
+		return fmt.Errorf("%w: systemd unit content must contain [Service] section with non-empty ExecStart", processdriver.ErrInvalidConfigPath)
 	}
 	return nil
 }
@@ -462,6 +603,10 @@ func parseUnitNames(raw []byte, prefix string) []string {
 		}
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
+			continue
+		}
+		// Skip ghost / uninstalled / masked units that cannot be controlled.
+		if len(fields) >= 2 && (fields[1] == "not-found" || fields[1] == "masked") {
 			continue
 		}
 		unit := fields[0]
@@ -592,19 +737,36 @@ func parseActiveUptime(raw string, now time.Time) int64 {
 	if raw == "" || raw == "n/a" {
 		return 0
 	}
+	candidates := []string{raw}
+	// Defense-in-depth: if a localized weekday prefix is still present (e.g. "四 2026-12-03 15:22:27 CST"),
+	// strip the first whitespace-delimited token when the remainder starts with a year digit.
+	if idx := strings.IndexByte(raw, ' '); idx > 0 {
+		rest := strings.TrimSpace(raw[idx+1:])
+		if len(rest) >= 4 && rest[0] >= '0' && rest[0] <= '9' {
+			candidates = append(candidates, rest)
+		}
+	}
 	layouts := []string{
 		"Mon 2006-01-02 15:04:05 MST",
 		"Mon 2006-01-02 15:04:05 UTC",
 		"2006-01-02 15:04:05 MST",
+		"2006-01-02 15:04:05 UTC",
+		"2006-01-02 15:04:05",
 		time.RFC3339,
 	}
-	for _, layout := range layouts {
-		if t, err := time.Parse(layout, raw); err == nil {
-			sec := int64(now.Sub(t).Seconds())
-			if sec < 0 {
-				return 0
+	loc := now.Location()
+	if loc == nil {
+		loc = time.Local
+	}
+	for _, cand := range candidates {
+		for _, layout := range layouts {
+			if t, err := time.ParseInLocation(layout, cand, loc); err == nil {
+				sec := int64(now.Sub(t).Seconds())
+				if sec < 0 {
+					return 0
+				}
+				return sec
 			}
-			return sec
 		}
 	}
 	return 0

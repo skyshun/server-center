@@ -28,6 +28,7 @@ var (
 	ErrInvalidStream     = errors.New("processdriver: invalid log stream")
 	ErrLogNotConfigured  = errors.New("processdriver: log file not configured")
 	ErrUnavailable       = errors.New("processdriver: driver unavailable")
+	ErrProtectedUnit     = errors.New("processdriver: protected system unit cannot be stopped or modified remotely")
 )
 
 // Process describes the runtime status and log locations of a managed process.
@@ -45,9 +46,13 @@ type Process struct {
 	Description   string  `json:"description"`
 }
 
-// FullName returns the canonical "group:name" identifier when Group is set,
-// otherwise returns Name.
+// FullName returns the canonical identifier for a process:
+// systemd units always use their real unit name (without a "group:" prefix),
+// while supervisor/mock processes use "group:name" when Group is set.
 func (p Process) FullName() string {
+	if strings.EqualFold(p.Driver, "systemd") {
+		return p.Name
+	}
 	if p.Group == "" || strings.HasPrefix(p.Name, p.Group+":") {
 		return p.Name
 	}

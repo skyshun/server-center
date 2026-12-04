@@ -1104,6 +1104,7 @@ export async function apiListReleases(params?: { os?: string; arch?: string }) {
 export async function apiUploadRelease(formData: FormData) {
   const { data } = await http.post<{ release: AgentReleaseItem }>('/releases', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 5 * 60 * 1000,
   });
   return data.release;
 }

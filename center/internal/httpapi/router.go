@@ -543,8 +543,13 @@ func (h *handler) dispatchProcessAction(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	req.ProgramName = normalizeSystemdProgramName(req.Driver, req.ProgramName)
 	if protoAction != scv1.CommandAction_COMMAND_ACTION_PROC_LIST && protoAction != scv1.CommandAction_COMMAND_ACTION_PROC_RELOAD && strings.TrimSpace(req.ProgramName) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "program_name is required for start/stop/restart"})
+		return
+	}
+	if err := validateProcessActionSafety(req.Driver, req.Action, req.ProgramName); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	if !h.authorizeNodes(c, rbac.PermProcessOperate, "PROCESS", actionLabel, fmt.Sprintf("%s %s (%d nodes)", actionLabel, req.ProgramName, len(req.NodeIDs)), req.NodeIDs) {
@@ -600,6 +605,10 @@ func (h *handler) dispatchProcessConfig(c *gin.Context) {
 	driver := strings.TrimSpace(req.Driver)
 	if driver == "" {
 		driver = "supervisor"
+	}
+	if err := validateProcessConfigSafety(driver, req.FileName); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 	cfgName := strings.TrimSpace(req.Name)
 	if cfgName == "" {
@@ -780,6 +789,10 @@ func (h *handler) deleteProcessConfig(c *gin.Context) {
 		nodeIDs = parseConfigNodeIDs(procCfg.TargetSelectorJSON)
 	}
 	if applyRemote && len(nodeIDs) > 0 {
+		if err := validateProcessConfigSafety(procCfg.Driver, procCfg.FileName); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		if !h.authorizeNodes(c, rbac.PermProcessConfig, "PROCESS", "PROCESS_CONFIG_DELETE", fmt.Sprintf("%s/%s (%d nodes)", procCfg.Driver, procCfg.FileName, len(nodeIDs)), nodeIDs) {
 			return
 		}
@@ -915,10 +928,11 @@ func (h *handler) streamEventsSSE(c *gin.Context) {
 
 func (h *handler) streamLogsSSE(c *gin.Context) {
 	tailLines, _ := strconv.Atoi(c.DefaultQuery("tail_lines", "200"))
+	driver := strings.TrimSpace(c.Query("driver"))
 	target := logbroker.Target{
 		NodeID:      strings.TrimSpace(c.Query("node_id")),
-		Driver:      strings.TrimSpace(c.Query("driver")),
-		ProgramName: strings.TrimSpace(c.Query("program")),
+		Driver:      driver,
+		ProgramName: normalizeSystemdProgramName(driver, c.Query("program")),
 		StreamType:  strings.TrimSpace(c.DefaultQuery("stream_type", "stdout")),
 		LogPath:     strings.TrimSpace(c.Query("log_path")),
 		TailLines:   int32(tailLines),
